@@ -1,0 +1,554 @@
+"""Broadcast overlay, 2D Spearman Pitch Control radar, and freeze-frame visual renderer."""
+
+from __future__ import annotations
+
+from collections import deque
+from pathlib import Path
+from typing import Optional
+
+import cv2
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from matplotlib.patches import Arc, Circle, Rectangle
+import numpy as np
+
+from .config import RenderConfig
+from .detectors import GOALKEEPER_CLASS_ID, REFEREE_CLASS_ID
+from .homography import HomographyResult, PitchHomographyEstimator
+from .kinematics import PlayerKinematics
+from .passing_lanes import PassOption
+from .pitch_control import PitchControlSurface
+from .pitch_geometry import FifaPitchConfig
+from .possession_events import PassEvent, PossessionState
+from .tracker import BallState
+
+
+def _risk_color_bgr(risk: float) -> tuple[int, int, int]:
+    """Color-code passing lanes: emerald green (open), amber (contested), crimson (blocked)."""
+    if risk < 0.25:
+        return (110, 225, 95)    # Green (BGR)
+    if risk < 0.55:
+        return (55, 195, 250)    # Amber (BGR)
+    return (80, 85, 240)         # Red (BGR)
+
+
+def _risk_color_hex(risk: float) -> str:
+    if risk < 0.25:
+        return "#4ADE80"
+    if risk < 0.55:
+        return "#FBBF24"
+    return "#F87171"
+
+
+class TacticalRenderer:
+    """Renders broadcast overlays + 2D Pitch Control tactical radar composite frames."""
+
+    def __init__(self, pitch_config: FifaPitchConfig, render_config: RenderConfig) -> None:
+        self.pitch_config = pitch_config
+        self.render_config = render_config
+        self._ball_trail: deque[tuple[float, float]] = deque(maxlen=35)
+        self._pc_history: deque[float] = deque(maxlen=150)
+
+    def reset_trails(self) -> None:
+        self._ball_trail.clear()
+
+    def _pitch_to_radar(self, x_m: float, y_m: float, pad: int = 24) -> tuple[int, int]:
+        rw = self.render_config.radar_width
+        rh = self.render_config.radar_height
+        px = int(pad + (x_m / self.pitch_config.length) * (rw - 2 * pad))
+        py = int(pad + (y_m / self.pitch_config.width) * (rh - 2 * pad))
+        return px, py
+
+    def draw_2d_radar(
+        self,
+        players: list[PlayerKinematics],
+        ball: Optional[BallState],
+        pitch_control: Optional[PitchControlSurface],
+        pass_options: list[PassOption],
+        possession: PossessionState,
+    ) -> np.ndarray:
+        """Render the 2D dark-slate FIFA pitch with Spearman Pitch Control & passing lanes."""
+        rw = self.render_config.radar_width
+        rh = self.render_config.radar_height
+        pad = 24
+        canvas = np.full((rh, rw, 3), (24, 28, 36), dtype=np.uint8)
+
+        # Pitch interior rectangle
+        x0, y0 = pad, pad
+        x1, y1 = rw - pad, rh - pad
+        pw, ph = x1 - x0, y1 - y0
+        cv2.rectangle(canvas, (x0, y0), (x1, y1), (34, 48, 42), thickness=-1)
+
+        # 1. Spearman Pitch Control smooth heatmap overlay
+        if pitch_control is not None:
+            p0 = pitch_control.ppcf_team0  # (ny, nx) in [0, 1]
+            p0_up = cv2.resize(p0, (pw, ph), interpolation=cv2.INTER_CUBIC)
+            p0_up = np.clip(p0_up, 0.0, 1.0)
+
+            c0 = np.array(self.render_config.team_0_color_bgr, dtype=np.float32)
+            c1 = np.array(self.render_config.team_1_color_bgr, dtype=np.float32)
+            mid = np.array([34.0, 44.0, 42.0], dtype=np.float32)
+
+            # Diverging blend: team0 color -> dark neutral -> team1 color
+            heat = np.empty((ph, pw, 3), dtype=np.float32)
+            t0_strength = np.clip((p0_up - 0.5) * 2.0, 0.0, 1.0)[..., None]
+            t1_strength = np.clip((0.5 - p0_up) * 2.0, 0.0, 1.0)[..., None]
+            heat = mid * (1.0 - t0_strength - t1_strength) + c0 * t0_strength + c1 * t1_strength
+
+            roi = canvas[y0:y1, x0:x1].astype(np.float32)
+            blended = 0.42 * roi + 0.58 * heat
+            canvas[y0:y1, x0:x1] = np.clip(blended, 0, 255).astype(np.uint8)
+
+        # 2. Crisp FIFA pitch markings
+        line_col = (210, 220, 228)
+        verts = self.pitch_config.vertices
+        for i_start, i_end in self.pitch_config.edges:
+            a = self._pitch_to_radar(float(verts[i_start - 1, 0]), float(verts[i_start - 1, 1]), pad)
+            b = self._pitch_to_radar(float(verts[i_end - 1, 0]), float(verts[i_end - 1, 1]), pad)
+            cv2.line(canvas, a, b, line_col, 1, cv2.LINE_AA)
+
+        # Center circle & spots
+        cc = self._pitch_to_radar(self.pitch_config.length / 2.0, self.pitch_config.width / 2.0, pad)
+        r_px = int((self.pitch_config.centre_circle_radius / self.pitch_config.length) * pw)
+        cv2.circle(canvas, cc, r_px, line_col, 1, cv2.LINE_AA)
+        cv2.circle(canvas, cc, 2, line_col, -1, cv2.LINE_AA)
+        for spot_x in (self.pitch_config.penalty_spot_distance, self.pitch_config.length - self.pitch_config.penalty_spot_distance):
+            sp = self._pitch_to_radar(spot_x, self.pitch_config.width / 2.0, pad)
+            cv2.circle(canvas, sp, 2, line_col, -1, cv2.LINE_AA)
+
+        # 3. Ball trail
+        if self.render_config.show_ball_trail and len(self._ball_trail) >= 2:
+            pts_trail = [self._pitch_to_radar(bx, by, pad) for bx, by in self._ball_trail]
+            for i in range(1, len(pts_trail)):
+                alpha = i / len(pts_trail)
+                col = (int(100 + 155 * alpha), int(180 + 75 * alpha), 255)
+                cv2.line(canvas, pts_trail[i - 1], pts_trail[i], col, 2, cv2.LINE_AA)
+
+        # 4. Top-K passing lanes
+        if self.render_config.show_passing_lanes and pass_options:
+            for opt in reversed(pass_options[:3]):
+                p_from = self._pitch_to_radar(opt.passer_xy[0], opt.passer_xy[1], pad)
+                p_to = self._pitch_to_radar(opt.receiver_xy[0], opt.receiver_xy[1], pad)
+                col = _risk_color_bgr(opt.interception_risk)
+                thick = 3 if opt.rank == 1 else 2
+                cv2.arrowedLine(canvas, p_from, p_to, col, thick, cv2.LINE_AA, tipLength=0.08)
+
+                # Compact risk badge at midpoint
+                mx = (p_from[0] + p_to[0]) // 2
+                my = (p_from[1] + p_to[1]) // 2
+                tag = f"#{opt.rank} {int(round(opt.completion_prob * 100))}%"
+                if opt.is_line_breaking:
+                    tag += " LB"
+                cv2.rectangle(canvas, (mx - 24, my - 9), (mx + 34, my + 6), (18, 22, 30), -1)
+                cv2.putText(
+                    canvas,
+                    tag,
+                    (mx - 22, my + 3),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.34,
+                    col,
+                    1,
+                    cv2.LINE_AA,
+                )
+
+        # 5. Players & velocity vectors
+        for p in players:
+            if not self.pitch_config.is_inside(p.pos, margin=4.0)[0]:
+                continue
+            pt = self._pitch_to_radar(p.x, p.y, pad)
+            if p.team_id == 0:
+                col = self.render_config.team_0_color_bgr
+            elif p.team_id == 1:
+                col = self.render_config.team_1_color_bgr
+            else:
+                col = self.render_config.referee_color_bgr
+
+            # Velocity arrow (0.6s lookahead)
+            if self.render_config.show_velocity_arrows and p.speed > 0.6 and p.team_id in (0, 1):
+                end_pt = self._pitch_to_radar(p.x + p.vx * 0.65, p.y + p.vy * 0.65, pad)
+                cv2.arrowedLine(canvas, pt, end_pt, (230, 235, 240), 1, cv2.LINE_AA, tipLength=0.3)
+
+            rad = 7 if p.tracker_id == possession.carrier_id else 6
+            border = (255, 255, 255) if p.tracker_id == possession.carrier_id else (18, 20, 26)
+            cv2.circle(canvas, pt, rad + 1, border, -1, cv2.LINE_AA)
+            cv2.circle(canvas, pt, rad - 1, col, -1, cv2.LINE_AA)
+            if p.class_id == GOALKEEPER_CLASS_ID:
+                cv2.circle(canvas, pt, rad + 2, (255, 220, 90), 1, cv2.LINE_AA)
+
+            cv2.putText(
+                canvas,
+                str(p.tracker_id),
+                (pt[0] - 5, pt[1] + 3),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.28,
+                (255, 255, 255),
+                1,
+                cv2.LINE_AA,
+            )
+
+        # 6. Ball marker
+        if ball is not None:
+            bpt = self._pitch_to_radar(ball.x, ball.y, pad)
+            cv2.circle(canvas, bpt, 5, (0, 0, 0), -1, cv2.LINE_AA)
+            cv2.circle(canvas, bpt, 4, (255, 255, 255), -1, cv2.LINE_AA)
+
+        return canvas
+
+    def annotate_broadcast(
+        self,
+        frame_bgr: np.ndarray,
+        players: list[PlayerKinematics],
+        ball: Optional[BallState],
+        homography: HomographyResult,
+        pass_options: list[PassOption],
+        possession: PossessionState,
+    ) -> np.ndarray:
+        """Draw team ellipses, perspective-projected passing lanes, and ball marker on broadcast."""
+        out = frame_bgr.copy()
+        h_img, w_img = out.shape[:2]
+
+        # Optional inverse-projected pitch wireframe for visual calibration check
+        if self.render_config.show_pitch_grid and homography.is_valid and homography.H_pitch_to_img is not None:
+            verts_px = PitchHomographyEstimator.transform_points(
+                self.pitch_config.vertices, homography.H_pitch_to_img
+            )
+            for i_start, i_end in self.pitch_config.edges:
+                a = tuple(np.round(verts_px[i_start - 1]).astype(int))
+                b = tuple(np.round(verts_px[i_end - 1]).astype(int))
+                if -w_img < a[0] < 2 * w_img and -w_img < b[0] < 2 * w_img:
+                    cv2.line(out, a, b, (120, 220, 180), 1, cv2.LINE_AA)
+
+        # Perspective-projected top-K passing lanes right onto the grass
+        if (
+            self.render_config.show_passing_lanes
+            and homography.is_valid
+            and homography.H_pitch_to_img is not None
+            and pass_options
+        ):
+            overlay = out.copy()
+            for opt in reversed(pass_options[:3]):
+                pts_m = np.array([opt.passer_xy, opt.receiver_xy], dtype=np.float32)
+                pts_px = PitchHomographyEstimator.transform_points(pts_m, homography.H_pitch_to_img)
+                p1 = tuple(np.round(pts_px[0]).astype(int))
+                p2 = tuple(np.round(pts_px[1]).astype(int))
+                if (
+                    -200 <= p1[0] <= w_img + 200
+                    and -200 <= p1[1] <= h_img + 200
+                    and -200 <= p2[0] <= w_img + 200
+                    and -200 <= p2[1] <= h_img + 200
+                ):
+                    col = _risk_color_bgr(opt.interception_risk)
+                    thick = 4 if opt.rank == 1 else 2
+                    cv2.arrowedLine(overlay, p1, p2, col, thick, cv2.LINE_AA, tipLength=0.06)
+            cv2.addWeighted(overlay, 0.72, out, 0.28, 0.0, out)
+
+        # Player ground ellipses & track IDs
+        for p in players:
+            x1, y1, x2, y2 = p.bbox_xyxy
+            bw = max(int(x2 - x1), 10)
+            cx, cy = int(round(p.foot_px[0])), int(round(p.foot_px[1]))
+            if p.team_id == 0:
+                col = self.render_config.team_0_color_bgr
+            elif p.team_id == 1:
+                col = self.render_config.team_1_color_bgr
+            else:
+                col = self.render_config.referee_color_bgr
+
+            is_carrier = p.tracker_id == possession.carrier_id
+            cv2.ellipse(
+                out,
+                (cx, cy),
+                (max(bw // 2, 10), max(int(bw * 0.20), 5)),
+                0.0,
+                -45.0,
+                235.0,
+                (255, 255, 255) if is_carrier else col,
+                3 if is_carrier else 2,
+                cv2.LINE_AA,
+            )
+            label = f"#{p.tracker_id}"
+            cv2.rectangle(out, (cx - 16, cy + 5), (cx + 16, cy + 20), col, -1)
+            cv2.putText(
+                out,
+                label,
+                (cx - 13, cy + 16),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.38,
+                (255, 255, 255),
+                1,
+                cv2.LINE_AA,
+            )
+
+        # Ball pointer triangle
+        if ball is not None:
+            bpx = ball.pixel_xy
+            if bpx is None and homography.is_valid and homography.H_pitch_to_img is not None:
+                proj = PitchHomographyEstimator.transform_points(
+                    ball.pos[None, :], homography.H_pitch_to_img
+                )[0]
+                bpx = (float(proj[0]), float(proj[1]))
+            if bpx is not None:
+                bx, by = int(round(bpx[0])), int(round(bpx[1]))
+                if 0 <= bx < w_img and 0 <= by < h_img:
+                    tri = np.array([[bx, by - 8], [bx - 8, by - 22], [bx + 8, by - 22]], dtype=np.int32)
+                    cv2.fillPoly(out, [tri], (40, 235, 255))
+                    cv2.polylines(out, [tri], True, (20, 20, 20), 1, cv2.LINE_AA)
+
+        return out
+
+    def render_composite(
+        self,
+        frame_bgr: np.ndarray,
+        frame_idx: int,
+        players: list[PlayerKinematics],
+        ball: Optional[BallState],
+        homography: HomographyResult,
+        pitch_control: Optional[PitchControlSurface],
+        pass_options: list[PassOption],
+        possession: PossessionState,
+        recent_event: Optional[PassEvent] = None,
+    ) -> np.ndarray:
+        """Compose broadcast video + 2D Pitch Control tactical radar + dark HUD panel."""
+        if ball is not None:
+            self._ball_trail.append((ball.x, ball.y))
+        if pitch_control is not None:
+            self._pc_history.append(pitch_control.team0_control_pct)
+
+        annotated = self.annotate_broadcast(
+            frame_bgr, players, ball, homography, pass_options, possession
+        )
+        radar = self.draw_2d_radar(
+            players, ball, pitch_control, pass_options, possession
+        )
+
+        # Build right-side tactical dashboard column (radar + live HUD + PC sparkline)
+        bh, bw = annotated.shape[:2]
+        rw = self.render_config.radar_width
+        panel_h = max(bh, self.render_config.radar_height + 220)
+        if bh != panel_h:
+            scale = panel_h / bh
+            annotated = cv2.resize(annotated, (int(bw * scale), panel_h), interpolation=cv2.INTER_AREA)
+            bh, bw = annotated.shape[:2]
+
+        sidebar = np.full((panel_h, rw, 3), (18, 22, 30), dtype=np.uint8)
+        sidebar[: radar.shape[0], : rw] = radar
+
+        # HUD text section below radar
+        y_cur = radar.shape[0] + 24
+        cv2.putText(
+            sidebar,
+            f"FRAME {frame_idx:04d}  |  PURE-PHYSICS TACTICAL ENGINE",
+            (18, y_cur),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.48,
+            (175, 190, 210),
+            1,
+            cv2.LINE_AA,
+        )
+        y_cur += 26
+
+        if pitch_control is not None:
+            t0_pc = pitch_control.team0_control_pct
+            t1_pc = pitch_control.team1_control_pct
+            # Pitch Control bar
+            bar_x, bar_w, bar_h = 18, rw - 36, 16
+            split = int(bar_w * (t0_pc / 100.0))
+            cv2.rectangle(sidebar, (bar_x, y_cur), (bar_x + split, y_cur + bar_h), self.render_config.team_0_color_bgr, -1)
+            cv2.rectangle(sidebar, (bar_x + split, y_cur), (bar_x + bar_w, y_cur + bar_h), self.render_config.team_1_color_bgr, -1)
+            y_cur += 32
+            cv2.putText(
+                sidebar,
+                f"Pitch Control:  Team A {t0_pc:4.1f}%  vs  Team B {t1_pc:4.1f}%",
+                (18, y_cur),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.46,
+                (235, 240, 245),
+                1,
+                cv2.LINE_AA,
+            )
+            y_cur += 22
+            cv2.putText(
+                sidebar,
+                f"Att. Third PC:  Team A {pitch_control.team0_att_third_pct:4.1f}%  |  Team B {pitch_control.team1_att_third_pct:4.1f}%",
+                (18, y_cur),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.42,
+                (170, 185, 200),
+                1,
+                cv2.LINE_AA,
+            )
+            y_cur += 26
+
+        # Possession & Best Pass Option
+        if possession.carrier_id is not None:
+            team_lbl = "Team A" if possession.team_id == 0 else "Team B"
+            cv2.putText(
+                sidebar,
+                f"Ball Carrier: #{possession.carrier_id} ({team_lbl})",
+                (18, y_cur),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.46,
+                (120, 235, 160),
+                1,
+                cv2.LINE_AA,
+            )
+            y_cur += 22
+            if pass_options:
+                best = pass_options[0]
+                lb_tag = " [LINE-BREAKING]" if best.is_line_breaking else ""
+                cv2.putText(
+                    sidebar,
+                    f"Best Option: -> #{best.receiver_id} | Open {best.completion_prob*100:.0f}% | Byp {best.opponents_bypassed}{lb_tag}",
+                    (18, y_cur),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.41,
+                    _risk_color_bgr(best.interception_risk),
+                    1,
+                    cv2.LINE_AA,
+                )
+                y_cur += 22
+        else:
+            status = "Ball in flight" if possession.in_flight else "No confirmed carrier"
+            cv2.putText(
+                sidebar,
+                f"Possession: {status}",
+                (18, y_cur),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.45,
+                (185, 195, 210),
+                1,
+                cv2.LINE_AA,
+            )
+            y_cur += 22
+
+        if recent_event is not None:
+            ev_col = (110, 230, 120) if recent_event.outcome == "completed" else (85, 95, 240)
+            cv2.putText(
+                sidebar,
+                f"Last Pass: #{recent_event.passer_id}->#{recent_event.receiver_id} ({recent_event.outcome}, {recent_event.actual_distance_m:.1f}m)",
+                (18, y_cur),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.40,
+                ev_col,
+                1,
+                cv2.LINE_AA,
+            )
+            y_cur += 22
+
+        # Mini Pitch Control timeline sparkline at bottom of sidebar
+        if len(self._pc_history) >= 2 and y_cur + 55 < panel_h:
+            sx0, sx1 = 18, rw - 18
+            sy0, sy1 = panel_h - 62, panel_h - 16
+            cv2.rectangle(sidebar, (sx0, sy0), (sx1, sy1), (28, 34, 46), -1)
+            mid_y = (sy0 + sy1) // 2
+            cv2.line(sidebar, (sx0, mid_y), (sx1, mid_y), (70, 80, 95), 1)
+            vals = list(self._pc_history)
+            pts = []
+            for idx, v in enumerate(vals):
+                px = int(sx0 + (idx / max(len(vals) - 1, 1)) * (sx1 - sx0))
+                py = int(sy1 - (np.clip(v, 0.0, 100.0) / 100.0) * (sy1 - sy0))
+                pts.append((px, py))
+            for i in range(1, len(pts)):
+                cv2.line(sidebar, pts[i - 1], pts[i], self.render_config.team_0_color_bgr, 2, cv2.LINE_AA)
+
+        return np.hstack([annotated, sidebar])
+
+
+def save_freeze_frame_figure(
+    output_path: Path,
+    pitch_config: FifaPitchConfig,
+    players: list[PlayerKinematics],
+    ball: Optional[BallState],
+    pitch_control: Optional[PitchControlSurface],
+    pass_options: list[PassOption],
+    title: str = "Tactical Freeze-Frame: Spearman Pitch Control & Passing Lanes",
+    actual_receiver_id: Optional[int] = None,
+) -> Path:
+    """Save a publication-grade dark-slate matplotlib figure of a tactical moment."""
+    fig, ax = plt.subplots(figsize=(11.5, 7.2), dpi=160)
+    fig.patch.set_facecolor("#0F172A")
+    ax.set_facecolor("#16231F")
+
+    L, W = pitch_config.length, pitch_config.width
+
+    # 1. Pitch Control contour/heatmap
+    if pitch_control is not None:
+        ax.imshow(
+            pitch_control.ppcf_team0,
+            extent=(0.0, L, W, 0.0),
+            origin="upper",
+            cmap="coolwarm_r",
+            vmin=0.0,
+            vmax=1.0,
+            alpha=0.58,
+            interpolation="bicubic",
+            zorder=1,
+        )
+
+    # 2. FIFA Pitch lines
+    verts = pitch_config.vertices
+    for i_start, i_end in pitch_config.edges:
+        p1, p2 = verts[i_start - 1], verts[i_end - 1]
+        ax.plot([p1[0], p2[0]], [p1[1], p2[1]], color="#E2E8F0", lw=1.3, alpha=0.85, zorder=2)
+
+    cc = Circle((L / 2.0, W / 2.0), pitch_config.centre_circle_radius, fill=False, edgecolor="#E2E8F0", lw=1.3, alpha=0.85, zorder=2)
+    ax.add_patch(cc)
+    ax.scatter([L / 2.0, pitch_config.penalty_spot_distance, L - pitch_config.penalty_spot_distance], [W / 2.0] * 3, c="#E2E8F0", s=16, zorder=2)
+
+    # 3. Top-4 passing lanes
+    for opt in reversed(pass_options[:4]):
+        col = _risk_color_hex(opt.interception_risk)
+        is_actual = actual_receiver_id is not None and opt.receiver_id == actual_receiver_id
+        lw = 3.0 if (opt.rank == 1 or is_actual) else 1.8
+        ls = "-" if opt.rank == 1 else "--"
+        ax.annotate(
+            "",
+            xy=opt.receiver_xy,
+            xytext=opt.passer_xy,
+            arrowprops=dict(arrowstyle="-|>,head_width=0.35,head_length=0.55", color=col, lw=lw, ls=ls),
+            zorder=4,
+        )
+        mx = 0.5 * (opt.passer_xy[0] + opt.receiver_xy[0])
+        my = 0.5 * (opt.passer_xy[1] + opt.receiver_xy[1])
+        tag = f"#{opt.rank} {opt.completion_prob*100:.0f}%"
+        if opt.is_line_breaking:
+            tag += " LB"
+        if is_actual:
+            tag += " ★"
+        ax.text(
+            mx, my, tag,
+            color="#F8FAFC", fontsize=8, fontweight="bold",
+            ha="center", va="center",
+            bbox=dict(boxstyle="round,pad=0.22", facecolor="#0F172A", edgecolor=col, alpha=0.88),
+            zorder=6,
+        )
+
+    # 4. Players & velocities
+    for p in players:
+        if not pitch_config.is_inside(p.pos, margin=3.0)[0]:
+            continue
+        col = "#38BDF8" if p.team_id == 0 else ("#F87171" if p.team_id == 1 else "#FACC15")
+        if p.speed > 0.5 and p.team_id in (0, 1):
+            ax.arrow(
+                p.x, p.y, p.vx * 0.65, p.vy * 0.65,
+                head_width=0.75, head_length=0.95, fc="#E2E8F0", ec="#E2E8F0", alpha=0.75, zorder=4,
+            )
+        ax.scatter([p.x], [p.y], s=190, c=col, edgecolors="#F8FAFC", linewidths=1.5, zorder=5)
+        ax.text(p.x, p.y, str(p.tracker_id), color="#0F172A", fontsize=7.5, fontweight="bold", ha="center", va="center", zorder=6)
+
+    # 5. Ball
+    if ball is not None:
+        ax.scatter([ball.x], [ball.y], s=85, c="#FFFFFF", edgecolors="#0F172A", linewidths=1.6, zorder=7)
+
+    ax.set_xlim(-2.5, L + 2.5)
+    ax.set_ylim(W + 2.5, -2.5)
+    ax.set_aspect("equal")
+    ax.axis("off")
+    ax.set_title(title, color="#F8FAFC", fontsize=12.5, fontweight="bold", pad=12)
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.tight_layout()
+    fig.savefig(output_path, facecolor=fig.get_facecolor(), bbox_inches="tight")
+    plt.close(fig)
+    return output_path
