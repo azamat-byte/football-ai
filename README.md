@@ -1,7 +1,8 @@
 # Football CV: Tactical Pitch Control & Passing-Lane Analyzer
 
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/azamat-byte/football-ai/blob/main/notebooks/run_on_colab_gpu.ipynb)
+[![Open 60s Demo in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/azamat-byte/football-ai/blob/main/notebooks/run_on_colab_gpu.ipynb)
+[![Full 90-Min Match Colab](https://img.shields.io/badge/Colab-Full%2090--Min%20Match-F9AB00?logo=googlecolab&logoColor=white)](https://colab.research.google.com/github/azamat-byte/football-ai/blob/main/notebooks/run_full_match_colab.ipynb)
 
 A pure-physics football computer vision & tactical analytics engine built on Roboflow's open-source football models (**player/goalkeeper/referee/ball detection** + **32-keypoint pitch calibration**).
 
@@ -84,6 +85,23 @@ streamlit run app/streamlit_app.py
      --ball-weights weights/football-ball-detection.pt ^
      --output-dir outputs/clip_0bfacc_local
    ```
+
+### Option C: Full 90-Minute Match Streaming Mode (Colab GPU / Constant RAM)
+For full-length 90-minute broadcast matches (`~135,000` frames @ 25 FPS), use the `--full-match` preset (or launch [`notebooks/run_full_match_colab.ipynb`](notebooks/run_full_match_colab.ipynb)):
+- **Constant O(1) RAM** single-pass streaming (no full-video buffering)
+- **`--sample-fps 5`** (`5×` speedup with auto-scaled velocity windows, ball gating & flight-time scramble filtering)
+- **`--half`** (`FP16` CUDA inference) + **`--pitch-first`** (skips player & ball detection on non-wide-angle close-ups/replays)
+- **Crash-safe Parquet checkpoints (`--checkpoint-every 2500 --resume`)** + **`match_report.png`** & **`match_summary.json`**
+
+```bash
+python scripts/run_analysis.py \
+  --video /path/to/match_90min.mp4 \
+  --player-weights weights/football-player-detection.pt \
+  --pitch-weights weights/football-pitch-detection.pt \
+  --ball-weights weights/football-ball-detection.pt \
+  --full-match --device cuda --sample-fps 5 --resume \
+  --output-dir outputs/match_90min
+```
 
 ---
 

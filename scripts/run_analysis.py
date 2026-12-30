@@ -34,13 +34,27 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ball-weights", type=Path, default=None, help="Optional dedicated local YOLO ball .pt weights")
     parser.add_argument("--device", type=str, default="cpu", help="Inference device for local YOLO ('cpu' or 'cuda')")
     parser.add_argument("--imgsz", type=int, default=1280, help="Inference resolution for local player YOLO model")
+    parser.add_argument("--half", action="store_true", help="Enable FP16 half-precision inference on CUDA GPU (~1.7x faster)")
+    parser.add_argument("--pitch-first", action="store_true", help="Run pitch keypoints first and skip player/ball detection on close-ups/replays")
     parser.add_argument("--no-cache", action="store_true", help="Disable local disk caching for Roboflow API calls")
+
+    # Full 90-minute streaming & checkpointing options
+    parser.add_argument(
+        "--full-match",
+        action="store_true",
+        help="Preset for 90-min matches: enables --streaming, --sample-fps 5, --half, --pitch-first, --no-video, --checkpoint-every 2500",
+    )
+    parser.add_argument("--streaming", action="store_true", help="Use constant-RAM single-pass streaming mode with Parquet checkpointing")
+    parser.add_argument("--sample-fps", type=float, default=None, help="Target analysis FPS in streaming mode (e.g. 5.0 or 2.5)")
+    parser.add_argument("--checkpoint-every", type=int, default=2500, help="Flush Parquet checkpoint every N analyzed frames (streaming mode)")
+    parser.add_argument("--resume", action="store_true", help="Resume an interrupted streaming run from checkpoint_state.json")
 
     # Team classifier & physics overrides
     parser.add_argument("--team-classifier", choices=["color", "siglip"], default="color")
     parser.add_argument("--pitch-preset", choices=["fifa", "roboflow_compat"], default="fifa")
     parser.add_argument("--team0-attacks", choices=["auto", "right", "left"], default="auto")
     parser.add_argument("--no-video", action="store_true", help="Skip MP4 rendering (export Parquet & PNGs only)")
+    parser.add_argument("--max-freeze-frames", type=int, default=40, help="Cap standard freeze-frame PNGs (line-breaking passes always saved)")
     parser.add_argument("--show-pitch-grid", action="store_true", help="Overlay inverse-projected pitch wireframe on broadcast")
     return parser.parse_args()
 
@@ -48,6 +62,13 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     cfg = PipelineConfig()
+
+    # Apply --full-match preset defaults cleanly without clobbering explicit user flags
+    use_streaming = args.streaming or args.full_match
+    sample_fps = args.sample_fps if args.sample_fps is not None else (5.0 if args.full_match else None)
+    use_half = args.half or args.full_match
+    use_pitch_first = args.pitch_first or args.full_match
+    save_video = not (args.no_video or args.full_match)
 
     if args.player_weights and args.pitch_weights:
         cfg.detector.backend = "ultralytics"
@@ -57,6 +78,8 @@ def main() -> None:
             cfg.detector.ball_weights_path = str(args.ball_weights)
         cfg.detector.device = args.device
         cfg.detector.imgsz = args.imgsz
+        cfg.detector.half = use_half
+        cfg.detector.pitch_first_gating = use_pitch_first
     elif args.synthetic:
         cfg.detector.backend = "synthetic"
     else:
@@ -70,7 +93,8 @@ def main() -> None:
     elif args.team0_attacks == "left":
         cfg.team_classifier.team_0_attacks_right = False
 
-    cfg.render.save_video = not args.no_video
+    cfg.render.save_video = save_video
+    cfg.render.max_freeze_frames = args.max_freeze_frames
     cfg.render.show_pitch_grid = args.show_pitch_grid
 
     pipeline = FootballCVPipeline(cfg)
@@ -79,6 +103,15 @@ def main() -> None:
             output_dir=args.output_dir,
             duration_s=args.duration_s,
             fps=args.fps,
+        )
+    elif use_streaming:
+        summary = pipeline.run_video_streaming(
+            video_path=args.video,
+            output_dir=args.output_dir,
+            sample_fps=sample_fps,
+            max_frames=args.max_frames,
+            checkpoint_every=args.checkpoint_every,
+            resume=args.resume,
         )
     else:
         summary = pipeline.run_video(
@@ -91,17 +124,21 @@ def main() -> None:
     print(f"Output directory : {summary.output_dir.resolve()}")
     print(f"Frames processed : {summary.total_frames} (valid homography: {summary.valid_homography_frames})")
     print(f"Pass events found: {len(summary.pass_events)}")
-    for ev in summary.pass_events:
+    for ev in summary.pass_events[:25]:
         lb = " [LINE-BREAKING]" if ev.actual_is_line_breaking else ""
         print(
             f"  Event #{ev.event_id}: f{ev.release_frame}->f{ev.arrival_frame} "
             f"#{ev.passer_id}->#{ev.receiver_id} ({ev.outcome}, {ev.actual_distance_m:.1f}m, "
             f"risk={ev.actual_interception_risk*100:.0f}%, best=#{ev.best_option_receiver_id}){lb}"
         )
+    if len(summary.pass_events) > 25:
+        print(f"  ... ({len(summary.pass_events) - 25} more events saved in pass_events.parquet)")
     if summary.video_path:
         print(f"Annotated video  : {summary.video_path}")
+    if summary.match_report_path:
+        print(f"Match report PNG : {summary.match_report_path}")
     print(f"Freeze-frame PNGs: {len(summary.freeze_frame_paths)}")
-    print(f"\nInspect interactively with:\n  streamlit run app/streamlit_app.py -- --run-dir {summary.output_dir}")
+    print(f"\nInspect interactively with:\n  streamlit run app/streamlit_app.py")
 
 
 if __name__ == "__main__":

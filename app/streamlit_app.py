@@ -98,32 +98,52 @@ def main() -> None:
     pitch_cfg = get_pitch_config(meta.get("pitch_preset", "fifa"))
     t0_right = bool(meta.get("team_0_attacks_right", True))
 
-    min_f = int(frames_df["frame_idx"].min())
-    max_f = int(frames_df["frame_idx"].max())
+    available_frames = frames_df["frame_idx"].astype(int).tolist()
+    if not available_frames:
+        st.warning("This run has zero analyzed frames.")
+        return
 
-    if "selected_frame" not in st.session_state:
-        st.session_state["selected_frame"] = min_f
+    frame_to_pos = {f: idx for idx, f in enumerate(available_frames)}
+    if "selected_frame_pos" not in st.session_state or st.session_state.get("active_run") != str(run_path):
+        st.session_state["selected_frame_pos"] = 0
+        st.session_state["active_run"] = str(run_path)
 
-    # Quick jump buttons for detected pass events
+    # Quick jump controls for detected pass events (scales cleanly to 90-min matches!)
     if len(events_df) > 0:
-        st.subheader("Jump to Detected Pass Events")
-        cols = st.columns(min(len(events_df), 5))
-        for i, (_, ev) in enumerate(events_df.head(5).iterrows()):
-            lb = " [LB]" if ev.get("actual_is_line_breaking", False) else ""
-            label = f"Pass #{int(ev['event_id'])}: #{int(ev['passer_id'])}→#{int(ev['receiver_id'])}{lb} (f{int(ev['release_frame'])})"
-            if cols[i % len(cols)].button(label, key=f"jump_ev_{i}"):
-                st.session_state["selected_frame"] = int(ev["release_frame"])
+        st.subheader("Jump to Detected Pass Event")
+        jc1, jc2, jc3 = st.columns([1.0, 2.2, 0.8])
+        lb_only = jc1.checkbox("Line-breaking only", value=False)
+        filtered_ev = events_df[events_df["actual_is_line_breaking"].astype(bool)] if lb_only else events_df
+        if len(filtered_ev) > 0:
+            ev_labels = {}
+            for _, ev in filtered_ev.iterrows():
+                rf = int(ev["release_frame"])
+                lb = " [LINE-BREAKING]" if ev.get("actual_is_line_breaking", False) else ""
+                ev_labels[
+                    f"Pass #{int(ev['event_id'])}: #{int(ev['passer_id'])}→#{int(ev['receiver_id'])} ({ev['outcome']}{lb}) @ frame {rf}"
+                ] = rf
+            chosen_lbl = jc2.selectbox("Select pass event", options=list(ev_labels.keys()), label_visibility="collapsed")
+            if jc3.button("Jump to frame", use_container_width=True):
+                target_f = ev_labels[chosen_lbl]
+                # Snap to nearest analyzed frame index (handles strided 5 FPS runs cleanly)
+                nearest_pos = int(np.argmin(np.abs(np.array(available_frames) - target_f)))
+                st.session_state["selected_frame_pos"] = nearest_pos
+        else:
+            jc2.caption("No line-breaking passes detected in this clip.")
 
-    frame_idx = st.slider(
-        "Frame Index",
-        min_value=min_f,
-        max_value=max_f,
-        value=int(np.clip(st.session_state["selected_frame"], min_f, max_f)),
+    frame_pos = st.slider(
+        "Timeline Scrubber (supports both full 25 FPS clips and strided 5 FPS full matches)",
+        min_value=0,
+        max_value=len(available_frames) - 1,
+        value=int(np.clip(st.session_state["selected_frame_pos"], 0, len(available_frames) - 1)),
     )
-    st.session_state["selected_frame"] = frame_idx
+    st.session_state["selected_frame_pos"] = frame_pos
+    frame_idx = available_frames[frame_pos]
 
-    frow = frames_df[frames_df["frame_idx"] == frame_idx].iloc[0]
+    frow = frames_df.iloc[frame_pos]
     ftracks = tracks_df[tracks_df["frame_idx"] == frame_idx]
+    ts_s = float(frow["timestamp_s"])
+    clock_str = f"{int(ts_s // 60):02d}:{ts_s % 60:04.1f}"
 
     # Reconstruct PlayerKinematics for live physics recomputation
     players: list[PlayerKinematics] = []
@@ -253,7 +273,7 @@ def main() -> None:
         ax.set_aspect("equal")
         ax.axis("off")
         ax.set_title(
-            f"Frame {frame_idx} ({frow['timestamp_s']:.2f}s) — Live Spearman Pitch Control",
+            f"Match Clock {clock_str} (Frame {frame_idx}) — Live Spearman Pitch Control",
             color="#F8FAFC", fontsize=11.5, fontweight="bold",
         )
         st.pyplot(fig, use_container_width=True)
@@ -287,8 +307,22 @@ def main() -> None:
         if len(tl) > 0:
             st.line_chart(tl, height=210)
 
-    # Bottom tabs: Pass Events Summary + Video Preview
-    tab_ev, tab_vid = st.tabs(["Detected Pass Events (Actual vs Optimal)", "Annotated Video"])
+    # Bottom tabs: Full-Match Report + Pass Events Summary + Video Preview
+    tab_rep, tab_ev, tab_vid = st.tabs([
+        "Full-Match Tactical Report",
+        "Detected Pass Events (Actual vs Optimal)",
+        "Annotated Video",
+    ])
+    with tab_rep:
+        rep_png = run_path / "match_report.png"
+        sum_json = run_path / "match_summary.json"
+        if rep_png.exists():
+            st.image(str(rep_png), use_container_width=True)
+        if sum_json.exists():
+            st.json(json.loads(sum_json.read_text(encoding="utf-8")))
+        if not rep_png.exists() and not sum_json.exists():
+            st.info("Run in `--streaming` or `--full-match` mode to generate a match-level report (`match_report.png` & `match_summary.json`).")
+
     with tab_ev:
         if len(events_df) > 0:
             st.dataframe(events_df, use_container_width=True, hide_index=True)
@@ -300,7 +334,7 @@ def main() -> None:
         if vid_path.exists():
             st.video(str(vid_path))
         else:
-            st.info("No `annotated.mp4` found in this run directory.")
+            st.info("No `annotated.mp4` found in this run directory (full-match mode defaults to `--no-video` to save time & disk).")
 
 
 if __name__ == "__main__":

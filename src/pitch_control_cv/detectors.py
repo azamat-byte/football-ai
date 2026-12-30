@@ -217,6 +217,7 @@ class UltralyticsDetector:
         self.ball_model = (
             YOLO(config.ball_weights_path) if config.ball_weights_path else None
         )
+        self._use_half = bool(config.half and str(config.device).startswith("cuda"))
         self._last_ball_px: Optional[tuple[float, float]] = None
         self._ball_slicer: Optional[sv.InferenceSlicer] = None
         if self.ball_model is not None:
@@ -226,6 +227,7 @@ class UltralyticsDetector:
                     imgsz=640,
                     conf=self.config.ball_confidence,
                     device=self.config.device,
+                    half=self._use_half,
                     verbose=False,
                 )[0]
                 return sv.Detections.from_ultralytics(res)
@@ -235,6 +237,28 @@ class UltralyticsDetector:
                 slice_wh=(640, 640),
                 overlap_wh=(100, 100),
             )
+
+    def _detect_pitch_keypoints(self, frame_bgr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Run the 32-keypoint pitch pose model."""
+        k_res = self.pitch_model(
+            frame_bgr,
+            device=self.config.device,
+            half=self._use_half,
+            verbose=False,
+        )[0]
+        kp_xy = np.zeros((32, 2), dtype=np.float32)
+        kp_conf = np.zeros((32,), dtype=np.float32)
+        if k_res.keypoints is not None and len(k_res.keypoints.xy) > 0:
+            raw_xy = k_res.keypoints.xy[0].cpu().numpy()
+            n = min(32, len(raw_xy))
+            kp_xy[:n] = raw_xy[:n]
+            if k_res.keypoints.conf is not None and len(k_res.keypoints.conf) > 0:
+                raw_conf = k_res.keypoints.conf[0].cpu().numpy()
+                kp_conf[:n] = raw_conf[:n]
+            else:
+                valid = (kp_xy[:, 0] > 1.0) & (kp_xy[:, 1] > 1.0)
+                kp_conf[valid] = 1.0
+        return kp_xy, kp_conf
 
     def _detect_ball_tiled(self, frame_bgr: np.ndarray) -> sv.Detections:
         """Detect small ball via fast 640x640 ROI around last position, falling back to full slicer."""
@@ -254,6 +278,7 @@ class UltralyticsDetector:
                 imgsz=640,
                 conf=self.config.ball_confidence,
                 device=self.config.device,
+                half=self._use_half,
                 verbose=False,
             )[0]
             b_det = sv.Detections.from_ultralytics(res)
@@ -275,12 +300,32 @@ class UltralyticsDetector:
         return b_det
 
     def detect_frame(self, frame_bgr: np.ndarray, frame_idx: int) -> FrameDetections:
-        # 1. Players, GKs, referees (and ball if no dedicated ball model)
+        # 1. Run 32-keypoint pitch detector first so close-ups/replays can short-circuit
+        kp_xy, kp_conf = self._detect_pitch_keypoints(frame_bgr)
+        if self.config.pitch_first_gating:
+            valid_kps = int(
+                np.count_nonzero(
+                    (kp_conf >= self.config.keypoint_confidence)
+                    & (kp_xy[:, 0] > 1.0)
+                    & (kp_xy[:, 1] > 1.0)
+                )
+            )
+            if valid_kps < self.config.pitch_gate_min_keypoints:
+                self._last_ball_px = None
+                return FrameDetections(
+                    detections=sv.Detections.empty(),
+                    keypoints_xy=kp_xy,
+                    keypoints_conf=kp_conf,
+                    raw_metadata={"skipped_non_tactical": True},
+                )
+
+        # 2. Players, GKs, referees (and ball if no dedicated ball model)
         p_res = self.player_model(
             frame_bgr,
             imgsz=self.config.imgsz,
             conf=min(self.config.player_confidence, self.config.ball_confidence),
             device=self.config.device,
+            half=self._use_half,
             verbose=False,
         )[0]
         p_det = sv.Detections.from_ultralytics(p_res)
@@ -289,7 +334,7 @@ class UltralyticsDetector:
         conf_parts = [p_det.confidence] if len(p_det) else []
         cls_parts = [p_det.class_id] if len(p_det) else []
 
-        # 2. Optional dedicated small-ball detector (ROI + InferenceSlicer from roboflow/sports)
+        # 3. Optional dedicated small-ball detector (ROI + InferenceSlicer from roboflow/sports)
         if self.ball_model is not None:
             b_det = self._detect_ball_tiled(frame_bgr)
             if len(b_det):
@@ -308,25 +353,6 @@ class UltralyticsDetector:
             )
         else:
             detections = sv.Detections.empty()
-
-        # 3. 32-keypoint pitch pose model
-        k_res = self.pitch_model(
-            frame_bgr,
-            device=self.config.device,
-            verbose=False,
-        )[0]
-        kp_xy = np.zeros((32, 2), dtype=np.float32)
-        kp_conf = np.zeros((32,), dtype=np.float32)
-        if k_res.keypoints is not None and len(k_res.keypoints.xy) > 0:
-            raw_xy = k_res.keypoints.xy[0].cpu().numpy()
-            n = min(32, len(raw_xy))
-            kp_xy[:n] = raw_xy[:n]
-            if k_res.keypoints.conf is not None and len(k_res.keypoints.conf) > 0:
-                raw_conf = k_res.keypoints.conf[0].cpu().numpy()
-                kp_conf[:n] = raw_conf[:n]
-            else:
-                valid = (kp_xy[:, 0] > 1.0) & (kp_xy[:, 1] > 1.0)
-                kp_conf[valid] = 1.0
 
         return FrameDetections(
             detections=detections,

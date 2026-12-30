@@ -35,6 +35,9 @@ class DetectorConfig(BaseModel):
     pitch_weights_path: Optional[str] = None
     ball_weights_path: Optional[str] = None
     device: str = "cpu"
+    half: bool = False
+    pitch_first_gating: bool = False
+    pitch_gate_min_keypoints: int = 4
     imgsz: int = 1280
     player_confidence: float = 0.30
     ball_confidence: float = 0.20
@@ -102,6 +105,7 @@ class PhysicsConfig(BaseModel):
     # Possession & pass-event state machine
     possession_radius_m: float = 2.4
     possession_hysteresis_frames: int = 3
+    min_pass_flight_s: float = 0.20
     top_k_lanes: int = 3
 
 
@@ -120,6 +124,7 @@ class RenderConfig(BaseModel):
     referee_color_bgr: tuple[int, int, int] = (50, 215, 250)  # Gold/Yellow (BGR)
     save_video: bool = True
     save_freeze_frames: bool = True
+    max_freeze_frames: Optional[int] = 40
 
 
 class PipelineConfig(BaseModel):

@@ -552,3 +552,107 @@ def save_freeze_frame_figure(
     fig.savefig(output_path, facecolor=fig.get_facecolor(), bbox_inches="tight")
     plt.close(fig)
     return output_path
+
+
+def save_match_summary_report(
+    output_path: Path,
+    frames_df,
+    events_df,
+    title: str = "Full-Match Tactical Report — Spearman Pitch Control & Passing Lanes",
+) -> Path:
+    """Save a 3-panel dark-slate match tactical summary dashboard (PNG)."""
+    fig = plt.figure(figsize=(13.5, 7.8), dpi=150)
+    fig.patch.set_facecolor("#0F172A")
+    gs = fig.add_gridspec(2, 2, height_ratios=[1.25, 1.0], hspace=0.35, wspace=0.25)
+
+    ax_tl = fig.add_subplot(gs[0, :])
+    ax_bar = fig.add_subplot(gs[1, 0])
+    ax_pass = fig.add_subplot(gs[1, 1])
+
+    for ax in (ax_tl, ax_bar, ax_pass):
+        ax.set_facecolor("#1E293B")
+        for spine in ax.spines.values():
+            spine.set_color("#334155")
+        ax.tick_params(colors="#CBD5E1", labelsize=9)
+
+    # Panel 1: Rolling Pitch Control Timeline over Match Minutes
+    valid = frames_df[frames_df["homography_valid"].astype(bool)].copy() if len(frames_df) else frames_df
+    if len(valid) > 0 and valid["team0_pc_pct"].notna().any():
+        mins = valid["timestamp_s"].to_numpy(dtype=float) / 60.0
+        win = max(5, min(75, len(valid) // 25))
+        pc_smooth = valid["team0_pc_pct"].rolling(win, min_periods=1, center=True).mean().to_numpy(dtype=float)
+
+        ax_tl.axhline(50.0, color="#64748B", lw=1.0, ls="--")
+        ax_tl.plot(mins, pc_smooth, color="#38BDF8", lw=2.0, label="Team A Rolling Pitch Control %")
+        ax_tl.fill_between(mins, 50.0, pc_smooth, where=pc_smooth >= 50.0, color="#38BDF8", alpha=0.28, interpolate=True)
+        ax_tl.fill_between(mins, 50.0, pc_smooth, where=pc_smooth < 50.0, color="#F87171", alpha=0.28, interpolate=True)
+
+        # Highlight line-breaking passes on the timeline
+        if len(events_df) > 0 and "actual_is_line_breaking" in events_df:
+            lb = events_df[events_df["actual_is_line_breaking"].astype(bool)]
+            if len(lb) > 0 and "frame_idx" in frames_df:
+                f_to_min = dict(zip(frames_df["frame_idx"], frames_df["timestamp_s"] / 60.0))
+                lb_mins = [f_to_min[int(rf)] for rf in lb["release_frame"] if int(rf) in f_to_min]
+                if lb_mins:
+                    ax_tl.scatter(lb_mins, [88.0] * len(lb_mins), marker="*", s=110, color="#FACC15", zorder=5, label="Line-Breaking Pass")
+
+        ax_tl.set_ylim(10.0, 95.0)
+        ax_tl.set_xlabel("Match Time (minutes)", color="#CBD5E1", fontsize=9.5)
+        ax_tl.set_ylabel("Team A Control %", color="#CBD5E1", fontsize=9.5)
+        ax_tl.legend(loc="lower right", facecolor="#0F172A", edgecolor="#334155", labelcolor="#F8FAFC", fontsize=8.5)
+    ax_tl.set_title("Rolling Spearman Pitch Control Timeline", color="#F8FAFC", fontsize=11, fontweight="bold")
+
+    # Panel 2: Territorial Dominance Comparison
+    t0_pc = float(valid["team0_pc_pct"].mean()) if len(valid) and valid["team0_pc_pct"].notna().any() else 50.0
+    t1_pc = 100.0 - t0_pc
+    t0_att = float(valid["team0_att_third_pct"].mean()) if len(valid) and valid["team0_att_third_pct"].notna().any() else 50.0
+    t1_att = float(valid["team1_att_third_pct"].mean()) if len(valid) and valid["team1_att_third_pct"].notna().any() else 50.0
+
+    cats = ["Overall Pitch Control %", "Attacking-Third Control %"]
+    y_pos = np.arange(len(cats))
+    h = 0.34
+    ax_bar.barh(y_pos - h / 2, [t0_pc, t0_att], height=h, color="#38BDF8", label="Team A")
+    ax_bar.barh(y_pos + h / 2, [t1_pc, t1_att], height=h, color="#F87171", label="Team B")
+    for idx, (v0, v1) in enumerate([(t0_pc, t1_pc), (t0_att, t1_att)]):
+        ax_bar.text(v0 + 1.5, idx - h / 2, f"{v0:.1f}%", va="center", color="#F8FAFC", fontsize=9, fontweight="bold")
+        ax_bar.text(v1 + 1.5, idx + h / 2, f"{v1:.1f}%", va="center", color="#F8FAFC", fontsize=9, fontweight="bold")
+    ax_bar.set_yticks(y_pos)
+    ax_bar.set_yticklabels(cats, color="#F8FAFC")
+    ax_bar.set_xlim(0.0, 108.0)
+    ax_bar.legend(loc="lower right", facecolor="#0F172A", edgecolor="#334155", labelcolor="#F8FAFC", fontsize=8.5)
+    ax_bar.set_title("Territorial Dominance", color="#F8FAFC", fontsize=11, fontweight="bold")
+
+    # Panel 3: Passing-Lane & Decision KPIs
+    ax_pass.axis("off")
+    n_ev = int(len(events_df))
+    n_comp = int((events_df["outcome"] == "completed").sum()) if n_ev else 0
+    n_lb = int(events_df["actual_is_line_breaking"].sum()) if n_ev else 0
+    avg_risk = float(events_df["actual_interception_risk"].mean() * 100.0) if n_ev else 0.0
+    opt_pct = float(events_df["chose_top_option"].mean() * 100.0) if n_ev else 0.0
+    valid_pct = float(frames_df["homography_valid"].mean() * 100.0) if len(frames_df) else 0.0
+    dur_min = float(frames_df["timestamp_s"].max() / 60.0) if len(frames_df) else 0.0
+
+    lines = [
+        f"Match Analyzed        :  {dur_min:.1f} min  ({len(frames_df):,} frames)",
+        f"Valid Wide-Angle View :  {valid_pct:.1f}% of frames",
+        f"Detected Pass Events  :  {n_ev}  ({n_comp} completed / {n_ev - n_comp} intercepted)",
+        f"Pass Completion Rate  :  {(n_comp / max(n_ev, 1)) * 100.0:.1f}%",
+        f"Line-Breaking Passes  :  {n_lb}",
+        f"Avg Interception Risk :  {avg_risk:.1f}%",
+        f"Chose #1 Ranked Option:  {opt_pct:.1f}%",
+    ]
+    ax_pass.text(
+        0.06, 0.88, "Match Passing & Calibration KPIs",
+        color="#F8FAFC", fontsize=11, fontweight="bold", transform=ax_pass.transAxes,
+    )
+    ax_pass.text(
+        0.06, 0.72, "\n".join(lines),
+        color="#E2E8F0", fontsize=10, family="monospace", va="top",
+        linespacing=1.65, transform=ax_pass.transAxes,
+    )
+
+    fig.suptitle(title, color="#F8FAFC", fontsize=13, fontweight="bold", y=0.98)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(output_path, facecolor=fig.get_facecolor(), bbox_inches="tight")
+    plt.close(fig)
+    return output_path

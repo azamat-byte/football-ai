@@ -50,8 +50,14 @@ class PassEvent:
 class PossessionAndPassDetector:
     """Tracks ball possession with temporal hysteresis and segments discrete pass events."""
 
-    def __init__(self, config: PhysicsConfig) -> None:
+    def __init__(
+        self,
+        config: PhysicsConfig,
+        fps: float = 25.0,
+        start_event_counter: int = 0,
+    ) -> None:
         self.config = config
+        self.fps = max(float(fps), 1.0)
         self._current_carrier_id: Optional[int] = None
         self._current_team_id: Optional[int] = None
         self._candidate_id: Optional[int] = None
@@ -62,7 +68,7 @@ class PossessionAndPassDetector:
         self._last_carrier_frame: int = -1
         self._last_options: list[PassOption] = []
         self._ball_in_flight: bool = False
-        self._event_counter: int = 0
+        self._event_counter: int = start_event_counter
         self.events: list[PassEvent] = []
 
     def reset(self) -> None:
@@ -137,7 +143,11 @@ class PossessionAndPassDetector:
                         pass_dist = float(
                             np.linalg.norm(nearest.pos - self._last_carrier.pos)
                         )
-                        if pass_dist >= self.config.min_pass_distance_m:
+                        flight_s = (frame_idx - self._last_carrier_frame) / self.fps
+                        if (
+                            pass_dist >= self.config.min_pass_distance_m
+                            and flight_s >= self.config.min_pass_flight_s
+                        ):
                             new_event = self._build_pass_event(
                                 release_frame=self._last_carrier_frame,
                                 arrival_frame=frame_idx,
