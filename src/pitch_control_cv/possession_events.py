@@ -208,6 +208,16 @@ class PossessionAndPassDetector:
             (o for o in options if o.receiver_id == receiver.tracker_id),
             None,
         )
+        # At low sample FPS (e.g. 5 FPS), ByteTrack can reassign a receiver's ID mid-flight;
+        # fall back to nearest release-frame passing target within 6.5 m of arrival position.
+        if actual_opt is None and outcome == "completed" and options:
+            recv_xy = receiver.pos
+            nearest_opt = min(
+                options,
+                key=lambda o: float(np.linalg.norm(np.array(o.receiver_xy, dtype=np.float32) - recv_xy)),
+            )
+            if float(np.linalg.norm(np.array(nearest_opt.receiver_xy, dtype=np.float32) - recv_xy)) <= 6.5:
+                actual_opt = nearest_opt
 
         actual_risk = actual_opt.interception_risk if actual_opt else (0.85 if outcome == "intercepted" else 0.25)
         actual_score = actual_opt.pass_score if actual_opt else 0.0
@@ -218,6 +228,8 @@ class PossessionAndPassDetector:
         best_risk = best_opt.interception_risk if best_opt else 0.0
         best_score = best_opt.pass_score if best_opt else actual_score
         best_lb = best_opt.is_line_breaking if best_opt else False
+
+        matched_receiver_id = actual_opt.receiver_id if actual_opt is not None else receiver.tracker_id
 
         return PassEvent(
             event_id=self._event_counter,
@@ -237,5 +249,5 @@ class PossessionAndPassDetector:
             best_option_score=best_score,
             best_option_is_line_breaking=best_lb,
             score_delta_vs_best=float(actual_score - best_score),
-            chose_top_option=(best_id is not None and receiver.tracker_id == best_id),
+            chose_top_option=(best_id is not None and matched_receiver_id == best_id),
         )

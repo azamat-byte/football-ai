@@ -165,3 +165,27 @@ def test_pitch_first_gating_short_circuits_player_and_ball_models() -> None:
     assert len(out.detections) == 0
     assert out.raw_metadata.get("skipped_non_tactical") is True
     assert det._last_ball_px is None
+
+
+def test_spatial_fallback_matches_reassigned_tracker_id() -> None:
+    """At 5 FPS, if ByteTrack swaps receiver ID mid-pass, spatial fallback still matches the option."""
+    from pitch_control_cv.passing_lanes import evaluate_passing_options
+
+    pitch = FifaPitchConfig()
+    cfg = PhysicsConfig(possession_hysteresis_frames=1, min_pass_distance_m=5.0, min_pass_flight_s=0.1)
+    det = PossessionAndPassDetector(cfg, fps=5.0)
+
+    passer = PlayerKinematics(1, 2, 0, 40.0, 34.0, 0.0, 0.0, 0.0, (0, 0, 10, 20), (5, 20))
+    recv_old = PlayerKinematics(2, 2, 0, 58.0, 34.0, 0.0, 0.0, 0.0, (0, 0, 10, 20), (5, 20))
+    # Same receiver 2 frames later with a reassigned tracker_id=99 and 1.2m displacement
+    recv_new = PlayerKinematics(99, 2, 0, 59.2, 34.0, 0.0, 0.0, 0.0, (0, 0, 10, 20), (5, 20))
+
+    det.update(0, [passer, recv_old], BallState(40.2, 34.0, 0.0, 0.0, True, 0))
+    opts = evaluate_passing_options(passer, [passer, recv_old], None, pitch, cfg, attacks_right=True)
+    det.record_carrier_snapshot(0, passer, opts)
+
+    _, ev = det.update(3, [passer, recv_new], BallState(59.0, 34.0, 0.0, 0.0, True, 0))
+    assert ev is not None
+    assert ev.outcome == "completed"
+    assert ev.chose_top_option is True
+    assert ev.actual_interception_risk == opts[0].interception_risk

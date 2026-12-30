@@ -46,10 +46,14 @@ class MultiObjectTracker:
 
     @staticmethod
     def _create_tracker(fps: float) -> sv.ByteTrack:
+        # Loosen IoU matching threshold at low sample FPS (e.g. 5 FPS) where players move further per step
+        match_thresh = 0.92 if fps < 12.0 else 0.80
+        min_consec = 1 if fps < 12.0 else 2
         try:
             return sv.ByteTrack(
                 frame_rate=int(round(fps)),
-                minimum_consecutive_frames=2,
+                minimum_matching_threshold=match_thresh,
+                minimum_consecutive_frames=min_consec,
             )
         except TypeError:
             return sv.ByteTrack(frame_rate=int(round(fps)))
