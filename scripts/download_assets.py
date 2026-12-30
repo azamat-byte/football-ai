@@ -75,11 +75,12 @@ def main() -> None:
     parser.add_argument("--weights", action="store_true", help="Download pretrained YOLO .pt weights into weights/")
     parser.add_argument("--videos", action="store_true", help="Download sample broadcast MP4 clips into data/")
     parser.add_argument("--clip", type=str, default=None, help="Download a single sample clip by filename (e.g. 0bfacc_0.mp4)")
-    parser.add_argument("--make-60s", action="store_true", help="Download two 30s clips and stitch into data/test_match_60s.mp4")
+    parser.add_argument("--make-60s", action="store_true", help="Download two 30s clips (0bfacc + 2e57b9) and stitch into data/test_match_60s.mp4")
+    parser.add_argument("--make-60s-v2", action="store_true", help="Download two unseen 30s clips (08fd33 + 573e61) and stitch into data/test_match_60s_v2.mp4")
     parser.add_argument("--force", action="store_true", help="Overwrite existing files")
     args = parser.parse_args()
 
-    if not args.weights and not args.videos and not args.clip and not args.make_60s:
+    if not args.weights and not args.videos and not args.clip and not args.make_60s and not args.make_60s_v2:
         args.weights = True
         args.clip = "0bfacc_0.mp4"
 
@@ -105,6 +106,17 @@ def main() -> None:
             build_60s_test_video(clip_a, clip_b, out_60s)
         else:
             print(f"[skip] {out_60s.name} already exists")
+
+    if args.make_60s_v2:
+        clip_a = ROOT / "data" / "08fd33_0.mp4"
+        clip_b = ROOT / "data" / "573e61_0.mp4"
+        download_file(SAMPLE_VIDEOS["08fd33_0.mp4"], clip_a, force=args.force)
+        download_file(SAMPLE_VIDEOS["573e61_0.mp4"], clip_b, force=args.force)
+        out_60s_v2 = ROOT / "data" / "test_match_60s_v2.mp4"
+        if not out_60s_v2.exists() or args.force:
+            build_60s_test_video(clip_a, clip_b, out_60s_v2)
+        else:
+            print(f"[skip] {out_60s_v2.name} already exists")
 
 
 if __name__ == "__main__":
