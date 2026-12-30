@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator, Optional
@@ -29,7 +29,13 @@ from .passing_lanes import PassOption, evaluate_passing_options
 from .pitch_control import PitchControlSurface, compute_pitch_control
 from .pitch_geometry import get_pitch_config
 from .possession_events import PassEvent, PossessionAndPassDetector
-from .renderer import TacticalRenderer, save_freeze_frame_figure, save_match_summary_report
+from .renderer import (
+    TacticalRenderer,
+    add_highlight_banner,
+    save_freeze_frame_figure,
+    save_match_summary_report,
+    transcode_to_h264,
+)
 from .simulator import TacticalScenarioSimulator
 from .team_classifier import build_team_classifier, extract_torso_crop
 from .tracker import BallKalmanTracker, MultiObjectTracker
@@ -47,6 +53,7 @@ class PipelineRunSummary:
     parquet_paths: dict[str, Path]
     freeze_frame_paths: list[Path]
     match_report_path: Optional[Path] = None
+    highlights_path: Optional[Path] = None
 
 
 class FootballCVPipeline:
@@ -313,6 +320,20 @@ class FootballCVPipeline:
 
         writer: Optional[cv2.VideoWriter] = None
         video_out_path = output_dir / "annotated.mp4" if self.config.render.save_video else None
+        highlights_writer: Optional[cv2.VideoWriter] = None
+        highlights_out_path = (
+            output_dir / "highlights.mp4" if self.config.render.save_highlights else None
+        )
+        need_composite = (video_out_path is not None) or (highlights_out_path is not None)
+
+        pre_frames = max(3, int(round(self.config.render.highlight_pre_s * effective_fps)))
+        post_frames = max(2, int(round(self.config.render.highlight_post_s * effective_fps)))
+        # Rolling O(1)-RAM buffer of recent composite frames for highlights reel
+        highlight_ring: deque[np.ndarray] = deque(maxlen=pre_frames + 8)
+        highlight_post_remaining = 0
+        highlight_banner_text = ""
+        highlight_clips_written = 0
+
         freeze_paths: list[Path] = sorted(freeze_dir.glob("*.png")) if freeze_dir.exists() else []
         max_freeze = self.config.render.max_freeze_frames
 
@@ -512,8 +533,8 @@ class FootballCVPipeline:
                 if pass_options:
                     exporter.add_pass_options(raw_frame_idx, pass_options)
 
-                # 8. Optional video rendering (usually off for 90-min Parquet batch runs)
-                if video_out_path is not None:
+                # 8. Optional compact full-match video + O(1)-RAM tactical highlights reel
+                if need_composite:
                     composite = renderer.render_composite(
                         frame_bgr=frame_bgr,
                         frame_idx=raw_frame_idx,
@@ -525,11 +546,44 @@ class FootballCVPipeline:
                         possession=possession,
                         recent_event=last_event,
                     )
-                    if writer is None:
-                        ch, cw = composite.shape[:2]
-                        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-                        writer = cv2.VideoWriter(str(video_out_path), fourcc, effective_fps, (cw, ch))
-                    writer.write(composite)
+                    if video_out_path is not None:
+                        if writer is None:
+                            ch, cw = composite.shape[:2]
+                            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+                            writer = cv2.VideoWriter(str(video_out_path), fourcc, effective_fps, (cw, ch))
+                        writer.write(composite)
+
+                    if highlights_out_path is not None:
+                        if new_event is not None and (
+                            highlight_clips_written < self.config.render.max_highlight_clips
+                            or new_event.actual_is_line_breaking
+                        ):
+                            lb_tag = " [LINE-BREAKING]" if new_event.actual_is_line_breaking else ""
+                            clock_min = new_event.release_frame / max(raw_fps, 1.0) / 60.0
+                            highlight_banner_text = (
+                                f"HIGHLIGHT #{new_event.event_id} ({clock_min:.1f}m): "
+                                f"#{new_event.passer_id}->#{new_event.receiver_id} "
+                                f"({new_event.outcome.upper()}, {new_event.actual_distance_m:.1f}m, "
+                                f"risk {new_event.actual_interception_risk*100:.0f}%){lb_tag}"
+                            )
+                            if highlights_writer is None:
+                                ch, cw = composite.shape[:2]
+                                fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+                                highlights_writer = cv2.VideoWriter(
+                                    str(highlights_out_path), fourcc, effective_fps, (cw, ch)
+                                )
+                            # Flush pre-event rolling buffer + current frame
+                            for prev_comp in highlight_ring:
+                                highlights_writer.write(add_highlight_banner(prev_comp, highlight_banner_text))
+                            highlight_ring.clear()
+                            highlights_writer.write(add_highlight_banner(composite, highlight_banner_text))
+                            highlight_post_remaining = post_frames
+                            highlight_clips_written += 1
+                        elif highlight_post_remaining > 0 and highlights_writer is not None:
+                            highlights_writer.write(add_highlight_banner(composite, highlight_banner_text))
+                            highlight_post_remaining -= 1
+                        else:
+                            highlight_ring.append(composite)
 
                 frames_in_chunk += 1
                 pbar.update(1)
@@ -555,6 +609,21 @@ class FootballCVPipeline:
             pbar.close()
             if writer is not None:
                 writer.release()
+            if highlights_writer is not None:
+                highlights_writer.release()
+
+        # Transcode to compact web-ready H.264 if ffmpeg is available
+        if self.config.render.transcode_h264:
+            if video_out_path is not None and video_out_path.exists():
+                transcode_to_h264(video_out_path)
+            if highlights_out_path is not None and highlights_out_path.exists():
+                transcode_to_h264(highlights_out_path)
+
+        final_highlights_path = (
+            highlights_out_path
+            if (highlights_out_path is not None and highlights_out_path.exists())
+            else None
+        )
 
         # Flush any trailing frames in final chunk
         if frames_in_chunk > 0 or chunk_events:
@@ -613,6 +682,7 @@ class FootballCVPipeline:
             parquet_paths=parquet_paths,
             freeze_frame_paths=freeze_paths,
             match_report_path=report_path,
+            highlights_path=final_highlights_path,
         )
 
     def _run_on_frames(
@@ -833,6 +903,9 @@ class FootballCVPipeline:
         finally:
             if writer is not None:
                 writer.release()
+
+        if self.config.render.transcode_h264 and video_out_path is not None and video_out_path.exists():
+            transcode_to_h264(video_out_path)
 
         metadata = {
             "source_name": source_name,

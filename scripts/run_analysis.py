@@ -42,7 +42,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--full-match",
         action="store_true",
-        help="Preset for 90-min matches: enables --streaming, --sample-fps 5, --half, --pitch-first, --no-video, --checkpoint-every 2500",
+        help="Preset for 90-min matches: --streaming, --sample-fps 5, --half, --pitch-first, compact 640p annotated.mp4 + highlights.mp4, checkpoints every 2500 frames",
     )
     parser.add_argument("--streaming", action="store_true", help="Use constant-RAM single-pass streaming mode with Parquet checkpointing")
     parser.add_argument("--sample-fps", type=float, default=None, help="Target analysis FPS in streaming mode (e.g. 5.0 or 2.5)")
@@ -53,7 +53,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--team-classifier", choices=["color", "siglip"], default="color")
     parser.add_argument("--pitch-preset", choices=["fifa", "roboflow_compat"], default="fifa")
     parser.add_argument("--team0-attacks", choices=["auto", "right", "left"], default="auto")
-    parser.add_argument("--no-video", action="store_true", help="Skip MP4 rendering (export Parquet & PNGs only)")
+    parser.add_argument("--no-video", action="store_true", help="Skip annotated.mp4 rendering (export Parquet, report & PNGs only)")
+    parser.add_argument("--save-highlights", action="store_true", help="Auto-generate highlights.mp4 tactical reel around detected pass events")
+    parser.add_argument("--no-highlights", action="store_true", help="Disable automatic highlights.mp4 generation in --full-match mode")
+    parser.add_argument("--video-height", type=int, default=None, help="Max composite video height in pixels (default 640 in --full-match mode)")
+    parser.add_argument("--no-h264", action="store_true", help="Skip automatic ffmpeg H.264 re-encoding")
     parser.add_argument("--max-freeze-frames", type=int, default=40, help="Cap standard freeze-frame PNGs (line-breaking passes always saved)")
     parser.add_argument("--show-pitch-grid", action="store_true", help="Overlay inverse-projected pitch wireframe on broadcast")
     return parser.parse_args()
@@ -68,7 +72,9 @@ def main() -> None:
     sample_fps = args.sample_fps if args.sample_fps is not None else (5.0 if args.full_match else None)
     use_half = args.half or args.full_match
     use_pitch_first = args.pitch_first or args.full_match
-    save_video = not (args.no_video or args.full_match)
+    save_video = not args.no_video
+    save_highlights = (args.save_highlights or args.full_match) and (not args.no_highlights)
+    video_height = args.video_height if args.video_height is not None else (640 if args.full_match else None)
 
     if args.player_weights and args.pitch_weights:
         cfg.detector.backend = "ultralytics"
@@ -94,6 +100,9 @@ def main() -> None:
         cfg.team_classifier.team_0_attacks_right = False
 
     cfg.render.save_video = save_video
+    cfg.render.save_highlights = save_highlights
+    cfg.render.video_max_height = video_height
+    cfg.render.transcode_h264 = not args.no_h264
     cfg.render.max_freeze_frames = args.max_freeze_frames
     cfg.render.show_pitch_grid = args.show_pitch_grid
 
@@ -135,6 +144,8 @@ def main() -> None:
         print(f"  ... ({len(summary.pass_events) - 25} more events saved in pass_events.parquet)")
     if summary.video_path:
         print(f"Annotated video  : {summary.video_path}")
+    if summary.highlights_path:
+        print(f"Highlights reel  : {summary.highlights_path}")
     if summary.match_report_path:
         print(f"Match report PNG : {summary.match_report_path}")
     print(f"Freeze-frame PNGs: {len(summary.freeze_frame_paths)}")

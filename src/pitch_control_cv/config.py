@@ -123,6 +123,12 @@ class RenderConfig(BaseModel):
     team_1_color_bgr: tuple[int, int, int] = (75, 85, 239)    # Coral Red (BGR)
     referee_color_bgr: tuple[int, int, int] = (50, 215, 250)  # Gold/Yellow (BGR)
     save_video: bool = True
+    save_highlights: bool = False
+    video_max_height: Optional[int] = None   # e.g. 640 for compact 90-min annotated MP4
+    highlight_pre_s: float = 2.5
+    highlight_post_s: float = 2.0
+    max_highlight_clips: int = 30
+    transcode_h264: bool = True              # auto-transcode to web H.264 if ffmpeg is available
     save_freeze_frames: bool = True
     max_freeze_frames: Optional[int] = 40
 

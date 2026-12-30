@@ -189,3 +189,45 @@ def test_spatial_fallback_matches_reassigned_tracker_id() -> None:
     assert ev.outcome == "completed"
     assert ev.chose_top_option is True
     assert ev.actual_interception_risk == opts[0].interception_risk
+
+
+def test_streaming_compact_video_and_highlights_reel(tmp_path: Path) -> None:
+    """Verify --full-match streaming outputs scaled annotated.mp4 and highlights.mp4."""
+    video_path, frame_map, _ = _write_synthetic_mp4(tmp_path, duration_s=8.5, fps=20.0)
+    out_dir = tmp_path / "video_and_highlights"
+
+    cfg = PipelineConfig()
+    cfg.render.save_video = True
+    cfg.render.save_highlights = True
+    cfg.render.video_max_height = 480
+    cfg.render.transcode_h264 = False  # keep test deterministic without requiring ffmpeg
+    cfg.team_classifier.team_0_attacks_right = True
+
+    pipeline = FootballCVPipeline(cfg)
+    det = _LookupSyntheticDetector(frame_map)
+    summary = pipeline.run_video_streaming(
+        video_path=video_path,
+        output_dir=out_dir,
+        sample_fps=5.0,
+        checkpoint_every=25,
+        detector=det,
+        show_progress=False,
+    )
+
+    assert summary.video_path is not None and summary.video_path.exists()
+    cap = cv2.VideoCapture(str(summary.video_path))
+    ok, frame = cap.read()
+    n_vid = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    cap.release()
+    assert ok and frame is not None and n_vid >= 35
+    assert frame.shape[0] == 480
+
+    # At least one pass event occurs in 8.5s -> highlights.mp4 should be created and playable
+    assert len(summary.pass_events) >= 1
+    assert summary.highlights_path is not None and summary.highlights_path.exists()
+    cap_h = cv2.VideoCapture(str(summary.highlights_path))
+    ok_h, frame_h = cap_h.read()
+    n_hl = int(cap_h.get(cv2.CAP_PROP_FRAME_COUNT))
+    cap_h.release()
+    assert ok_h and frame_h is not None and n_hl >= 5
+    assert frame_h.shape[0] == 480

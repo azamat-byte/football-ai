@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from collections import deque
 from pathlib import Path
+import shutil
+import subprocess
 from typing import Optional
 
 import cv2
@@ -452,7 +454,72 @@ class TacticalRenderer:
             for i in range(1, len(pts)):
                 cv2.line(sidebar, pts[i - 1], pts[i], self.render_config.team_0_color_bgr, 2, cv2.LINE_AA)
 
-        return np.hstack([annotated, sidebar])
+        composite = np.hstack([annotated, sidebar])
+        max_h = self.render_config.video_max_height
+        if max_h is not None and composite.shape[0] > max_h:
+            scale = max_h / composite.shape[0]
+            # Keep even width/height for H.264 yuv420p compatibility
+            new_w = max(2, int(round(composite.shape[1] * scale)) // 2 * 2)
+            new_h = max(2, int(max_h) // 2 * 2)
+            composite = cv2.resize(composite, (new_w, new_h), interpolation=cv2.INTER_AREA)
+        return composite
+
+
+def add_highlight_banner(frame_bgr: np.ndarray, text: str) -> np.ndarray:
+    """Stamp a sleek top tactical banner onto highlight-reel frames."""
+    out = frame_bgr.copy()
+    h, w = out.shape[:2]
+    bar_h = max(32, int(h * 0.055))
+    overlay = out.copy()
+    cv2.rectangle(overlay, (0, 0), (w, bar_h), (15, 23, 42), -1)
+    cv2.addWeighted(overlay, 0.82, out, 0.18, 0.0, out)
+    cv2.rectangle(out, (0, bar_h - 2), (w, bar_h), (56, 189, 248), -1)
+    cv2.putText(
+        out,
+        text,
+        (16, int(bar_h * 0.68)),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        max(0.48, h / 1150.0),
+        (248, 250, 252),
+        1,
+        cv2.LINE_AA,
+    )
+    return out
+
+
+def transcode_to_h264(video_path: Path) -> Path:
+    """Re-encode an OpenCV mp4v video to compact web-playable H.264 if ffmpeg is installed."""
+    if not video_path.exists() or shutil.which("ffmpeg") is None:
+        return video_path
+    tmp_out = video_path.with_name(f"{video_path.stem}_h264.mp4")
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-loglevel",
+        "error",
+        "-i",
+        str(video_path),
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "24",
+        "-movflags",
+        "+faststart",
+        str(tmp_out),
+    ]
+    try:
+        res = subprocess.run(cmd, check=False, capture_output=True)
+        if res.returncode == 0 and tmp_out.exists() and tmp_out.stat().st_size > 0:
+            tmp_out.replace(video_path)
+        else:
+            tmp_out.unlink(missing_ok=True)
+    except Exception:
+        tmp_out.unlink(missing_ok=True)
+    return video_path
 
 
 def save_freeze_frame_figure(

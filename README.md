@@ -91,7 +91,7 @@ For full-length 90-minute broadcast matches (`~135,000` frames @ 25 FPS), use th
 - **Constant O(1) RAM** single-pass streaming (no full-video buffering)
 - **`--sample-fps 5`** (`5×` speedup with auto-scaled velocity windows, ball gating & flight-time scramble filtering)
 - **`--half`** (`FP16` CUDA inference) + **`--pitch-first`** (skips player & ball detection on non-wide-angle close-ups/replays)
-- **Crash-safe Parquet checkpoints (`--checkpoint-every 2500 --resume`)** + **`match_report.png`** & **`match_summary.json`**
+- **Crash-safe Parquet checkpoints (`--checkpoint-every 2500 --resume`)** + **`match_report.png`**, compact 640p H.264 **`annotated.mp4`**, and auto-cut **`highlights.mp4`** tactical reel around key/line-breaking pass events
 
 ```bash
 python scripts/run_analysis.py \

@@ -330,11 +330,16 @@ def main() -> None:
             st.info("No discrete pass events were detected in this clip.")
 
     with tab_vid:
+        hl_path = run_path / "highlights.mp4"
         vid_path = run_path / "annotated.mp4"
+        if hl_path.exists():
+            st.subheader("Tactical Highlights Reel (`highlights.mp4`)")
+            st.video(str(hl_path))
         if vid_path.exists():
+            st.subheader("Full Annotated Video (`annotated.mp4`)")
             st.video(str(vid_path))
-        else:
-            st.info("No `annotated.mp4` found in this run directory (full-match mode defaults to `--no-video` to save time & disk).")
+        if not hl_path.exists() and not vid_path.exists():
+            st.info("No `highlights.mp4` or `annotated.mp4` found in this run directory (re-run without `--no-video`).")
 
 
 if __name__ == "__main__":
