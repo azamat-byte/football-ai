@@ -36,6 +36,7 @@ from .renderer import (
     AsyncVideoWriter,
     TacticalRenderer,
     add_highlight_banner,
+    extract_highlights_from_video,
     save_freeze_frame_figure,
     save_match_summary_report,
     transcode_to_h264,
@@ -930,6 +931,9 @@ class FootballCVPipeline:
         output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
         freeze_dir = output_dir / "freeze_frames"
+        if not resume and freeze_dir.exists():
+            for old_png in freeze_dir.glob("*.png"):
+                old_png.unlink(missing_ok=True)
 
         start_raw_frame = 0
         next_chunk_idx = 0
@@ -963,10 +967,13 @@ class FootballCVPipeline:
         highlights_out_path = (
             output_dir / "highlights.mp4" if self.config.render.save_highlights else None
         )
-        need_composite = (video_out_path is not None) or (highlights_out_path is not None)
+        # When annotated.mp4 is written, extract highlights.mp4 post-loop (zero competing encoders!)
+        inline_highlights = (highlights_out_path is not None) and (video_out_path is None)
+        need_composite = (video_out_path is not None) or inline_highlights
 
         writer: Optional[AsyncVideoWriter] = None
         highlights_writer: Optional[AsyncVideoWriter] = None
+        highlight_intervals_s: list[tuple[float, float]] = []
 
         pre_frames = max(10, int(round(self.config.render.highlight_pre_s * raw_fps)))
         post_frames = max(10, int(round(self.config.render.highlight_post_s * raw_fps)))
@@ -975,7 +982,8 @@ class FootballCVPipeline:
         highlight_banner_text = ""
         highlight_clips_written = 0
 
-        freeze_paths: list[Path] = sorted(freeze_dir.glob("*.png")) if freeze_dir.exists() else []
+        freeze_paths: list[Path] = sorted(freeze_dir.glob("*.png")) if (resume and freeze_dir.exists()) else []
+        pending_freeze_jobs: list[tuple] = []
         max_freeze = self.config.render.max_freeze_frames
         release_snapshots: OrderedDict[int, tuple] = OrderedDict()
 
@@ -1034,42 +1042,52 @@ class FootballCVPipeline:
                 writer.write(composite)
 
             if highlights_out_path is not None:
-                if (
+                is_hl = (
                     new_ev is not None
                     and _is_high_signal_highlight(new_ev, self.config.render.highlight_min_distance_m)
                     and (
                         highlight_clips_written < self.config.render.max_highlight_clips
                         or new_ev.actual_is_line_breaking
                     )
-                ):
-                    lb_tag = " [LINE-BREAKING]" if new_ev.actual_is_line_breaking else ""
-                    clock_min = new_ev.release_frame / max(raw_fps, 1.0) / 60.0
-                    highlight_banner_text = (
-                        f"HIGHLIGHT #{new_ev.event_id} ({clock_min:.1f}m): "
-                        f"#{new_ev.passer_id}->#{new_ev.receiver_id} "
-                        f"({new_ev.outcome.upper()}, {new_ev.actual_distance_m:.1f}m, "
-                        f"risk {new_ev.actual_interception_risk*100:.0f}%){lb_tag}"
-                    )
-                    if highlights_writer is None:
-                        ch, cw = composite.shape[:2]
-                        highlights_writer = AsyncVideoWriter(
-                            highlights_out_path,
-                            fps=raw_fps,
-                            width=cw,
-                            height=ch,
-                            use_h264=self.config.render.transcode_h264,
-                        )
-                    for prev_comp in highlight_ring:
-                        highlights_writer.write(add_highlight_banner(prev_comp, highlight_banner_text))
-                    highlight_ring.clear()
-                    highlights_writer.write(add_highlight_banner(composite, highlight_banner_text))
-                    highlight_post_remaining = post_frames
+                )
+                if is_hl and not inline_highlights:
+                    t_rel = new_ev.release_frame / max(raw_fps, 1.0)
+                    t_arr = new_ev.arrival_frame / max(raw_fps, 1.0)
+                    highlight_intervals_s.append((
+                        max(0.0, t_rel - self.config.render.highlight_pre_s),
+                        t_arr + self.config.render.highlight_post_s,
+                    ))
                     highlight_clips_written += 1
-                elif highlight_post_remaining > 0 and highlights_writer is not None:
-                    highlights_writer.write(add_highlight_banner(composite, highlight_banner_text))
-                    highlight_post_remaining -= 1
-                else:
-                    highlight_ring.append(composite)
+                elif inline_highlights:
+                    if is_hl:
+                        lb_tag = " [LINE-BREAKING]" if new_ev.actual_is_line_breaking else ""
+                        clock_min = new_ev.release_frame / max(raw_fps, 1.0) / 60.0
+                        highlight_banner_text = (
+                            f"HIGHLIGHT #{new_ev.event_id} ({clock_min:.1f}m): "
+                            f"#{new_ev.passer_id}->#{new_ev.receiver_id} "
+                            f"({new_ev.outcome.upper()}, {new_ev.actual_distance_m:.1f}m, "
+                            f"risk {new_ev.actual_interception_risk*100:.0f}%){lb_tag}"
+                        )
+                        if highlights_writer is None:
+                            ch, cw = composite.shape[:2]
+                            highlights_writer = AsyncVideoWriter(
+                                highlights_out_path,
+                                fps=raw_fps,
+                                width=cw,
+                                height=ch,
+                                use_h264=self.config.render.transcode_h264,
+                            )
+                        for prev_comp in highlight_ring:
+                            highlights_writer.write(add_highlight_banner(prev_comp, highlight_banner_text))
+                        highlight_ring.clear()
+                        highlights_writer.write(add_highlight_banner(composite, highlight_banner_text))
+                        highlight_post_remaining = post_frames
+                        highlight_clips_written += 1
+                    elif highlight_post_remaining > 0 and highlights_writer is not None:
+                        highlights_writer.write(add_highlight_banner(composite, highlight_banner_text))
+                        highlight_post_remaining -= 1
+                    else:
+                        highlight_ring.append(composite)
 
         def _warmup_segment_from_batch(
             kf_frames: list[np.ndarray],
@@ -1203,31 +1221,9 @@ class FootballCVPipeline:
                     j_pos, fdet, ran_pitch = kf_lookup[li]
                     ts_s = r_idx / max(raw_fps, 1.0)
 
-                    # On a cut: flush previous inter-frames with prev_kf before resetting
+                    # Homography update FIRST so both histogram cuts AND homography-jump cuts trigger full reset!
                     if pre_cut:
-                        if prev_kf is not None:
-                            for inter_idx, inter_bgr in pending_inter_frames:
-                                _write_output_frame(
-                                    inter_bgr, inter_idx, prev_kf.h_res, prev_kf.players,
-                                    prev_kf.ball, prev_kf.pc_surface, prev_kf.pass_options,
-                                    prev_kf.possession, None, prev_kf.recent_event,
-                                )
-                                emitted_video_frames += 1
-                                pbar.update(1)
-                        pending_inter_frames.clear()
-                        prev_kf = None
-                        last_pc_surface = None
-                        tracker.reset()
-                        ball_tracker.reset()
-                        kinematics.reset()
-                        possession_det.reset()
-                        renderer.reset_trails()
-                        team_clf.reset_votes()
                         homography_est.reset()
-                        # Multi-frame post-cut warmup from remaining keyframes in this window!
-                        _warmup_segment_from_batch(kf_imgs[j_pos:], kf_dets[j_pos:])
-
-                    # Homography update (or reuse smoothed homography on non-pitch keyframes)
                     if ran_pitch:
                         h_res = homography_est.update(
                             fdet.keypoints_xy, fdet.keypoints_conf, frame_bgr=None
@@ -1246,6 +1242,29 @@ class FootballCVPipeline:
                             median_reproj_error_m=last_h_res.median_reproj_error_m,
                             used_cached_homography=True,
                         )
+
+                    # Trigger clean tracker + team-classifier reset on EITHER histogram cut OR homography-jump cut!
+                    if pre_cut or h_res.is_camera_cut:
+                        if prev_kf is not None:
+                            for inter_idx, inter_bgr in pending_inter_frames:
+                                _write_output_frame(
+                                    inter_bgr, inter_idx, prev_kf.h_res, prev_kf.players,
+                                    prev_kf.ball, prev_kf.pc_surface, prev_kf.pass_options,
+                                    prev_kf.possession, None, prev_kf.recent_event,
+                                )
+                                emitted_video_frames += 1
+                                pbar.update(1)
+                        pending_inter_frames.clear()
+                        prev_kf = None
+                        last_pc_surface = None
+                        tracker.reset()
+                        ball_tracker.reset()
+                        kinematics.reset()
+                        possession_det.reset()
+                        renderer.reset_trails()
+                        team_clf.reset_votes()
+                        # Multi-frame post-cut warmup from remaining keyframes in this window!
+                        _warmup_segment_from_batch(kf_imgs[j_pos:], kf_dets[j_pos:])
 
                     tracked = tracker.update(fdet.detections)
                     players_kin: list[PlayerKinematics] = []
@@ -1366,16 +1385,8 @@ class FootballCVPipeline:
                                 f"#{new_event.passer_id} -> #{new_event.receiver_id} ({new_event.outcome.upper()}{lb}) | "
                                 f"Actual Risk {new_event.actual_interception_risk*100:.0f}% vs Best #{new_event.best_option_receiver_id} ({new_event.best_option_risk*100:.0f}%)"
                             )
-                            save_freeze_frame_figure(
-                                output_path=fig_path,
-                                pitch_config=self.pitch_config,
-                                players=snap_p,
-                                ball=snap_b,
-                                pitch_control=snap_pc,
-                                pass_options=snap_opts,
-                                title=title,
-                                actual_receiver_id=new_event.receiver_id,
-                            )
+                            # Defer matplotlib rendering until after the 25 FPS video loop finishes!
+                            pending_freeze_jobs.append((fig_path, snap_p, snap_b, snap_pc, snap_opts, title, new_event.receiver_id))
                             freeze_paths.append(fig_path)
 
                     curr_kf = _KeyframeState(
@@ -1501,9 +1512,41 @@ class FootballCVPipeline:
                 highlights_writer.release()
 
         wall_s = time.perf_counter() - stage_timers["t_start"]
+
+        # Fast post-loop highlights extraction from annotated.mp4 (zero CPU contention during loop!)
+        if highlights_out_path is not None and not inline_highlights and video_out_path is not None and video_out_path.exists():
+            if not highlight_intervals_s and possession_det.events:
+                # Fallback: top-3 longest passes so short clips still get a crisp highlights reel
+                top_evs = sorted(possession_det.events, key=lambda e: e.actual_distance_m, reverse=True)[:3]
+                for ev in top_evs:
+                    highlight_intervals_s.append((
+                        max(0.0, ev.release_frame / max(raw_fps, 1.0) - self.config.render.highlight_pre_s),
+                        ev.arrival_frame / max(raw_fps, 1.0) + self.config.render.highlight_post_s,
+                    ))
+            extract_highlights_from_video(
+                source_video=video_out_path,
+                output_path=highlights_out_path,
+                intervals_s=highlight_intervals_s,
+                fps=raw_fps,
+            )
+
+        # Render deferred freeze-frame PNGs at crisp 110 DPI
+        for fig_path, snap_p, snap_b, snap_pc, snap_opts, title, actual_recv in pending_freeze_jobs:
+            save_freeze_frame_figure(
+                output_path=fig_path,
+                pitch_config=self.pitch_config,
+                players=snap_p,
+                ball=snap_b,
+                pitch_control=snap_pc,
+                pass_options=snap_opts,
+                title=title,
+                actual_receiver_id=actual_recv,
+                dpi=110,
+            )
+
         if show_progress:
             print(
-                f"[Timing] wall={wall_s:.1f}s ({emitted_video_frames / max(wall_s, 1e-6):.1f} output FPS) | "
+                f"[Timing] loop_wall={wall_s:.1f}s ({emitted_video_frames / max(wall_s, 1e-6):.1f} output FPS) | "
                 f"gpu_detect={stage_timers['gpu_detect_s']:.1f}s | cpu_track_render={stage_timers['cpu_render_s']:.1f}s | "
                 f"encoder={codec_used}"
             )

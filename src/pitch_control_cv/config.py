@@ -56,7 +56,7 @@ class HomographyConfig(BaseModel):
     ransac_reproj_threshold_m: float = 3.0
     max_median_reproj_error_m: float = 2.5
     ema_alpha: float = 0.35
-    cut_hist_threshold: float = 0.45
+    cut_hist_threshold: float = 0.30
     max_homography_jump_m: float = 12.0
     pitch_preset: Literal["fifa", "roboflow_compat"] = "fifa"
 

@@ -247,7 +247,7 @@ class TacticalRenderer:
             scale = float(target_height) / float(orig_h)
             new_w = max(2, int(round(orig_w * scale)) // 2 * 2)
             new_h = max(2, int(target_height) // 2 * 2)
-            out = cv2.resize(frame_bgr, (new_w, new_h), interpolation=cv2.INTER_AREA)
+            out = cv2.resize(frame_bgr, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
             sx = new_w / float(orig_w)
             sy = new_h / float(orig_h)
         else:
@@ -389,7 +389,7 @@ class TacticalRenderer:
         panel_h = max(bh, min_panel_h)
         if bh != panel_h:
             scale = panel_h / bh
-            annotated = cv2.resize(annotated, (max(2, int(bw * scale) // 2 * 2), panel_h), interpolation=cv2.INTER_AREA)
+            annotated = cv2.resize(annotated, (max(2, int(bw * scale) // 2 * 2), panel_h), interpolation=cv2.INTER_LINEAR)
             bh, bw = annotated.shape[:2]
 
         sidebar = np.full((panel_h, rw, 3), (18, 22, 30), dtype=np.uint8)
@@ -518,7 +518,7 @@ class TacticalRenderer:
             scale = max_h / composite.shape[0]
             new_w = max(2, int(round(composite.shape[1] * scale)) // 2 * 2)
             new_h = max(2, int(max_h) // 2 * 2)
-            composite = cv2.resize(composite, (new_w, new_h), interpolation=cv2.INTER_AREA)
+            composite = cv2.resize(composite, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
         return composite
 
 
@@ -609,7 +609,7 @@ class AsyncVideoWriter:
                     return ["-c:v", "h264_nvenc", "-preset", "p1", "-cq", "27"]
         except Exception:
             pass
-        return ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "26"]
+        return ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "26"]
 
     def _worker(self) -> None:
         while True:
@@ -619,7 +619,7 @@ class AsyncVideoWriter:
                 break
             try:
                 if frame.shape[1] != self.width or frame.shape[0] != self.height:
-                    frame = cv2.resize(frame, (self.width, self.height), interpolation=cv2.INTER_AREA)
+                    frame = cv2.resize(frame, (self.width, self.height), interpolation=cv2.INTER_LINEAR)
                 if self._proc is not None and self._proc.stdin is not None:
                     self._proc.stdin.write(np.ascontiguousarray(frame).tobytes())
                 elif self._cv_writer is not None:
@@ -703,6 +703,78 @@ def transcode_to_h264(video_path: Path) -> Path:
     return video_path
 
 
+def extract_highlights_from_video(
+    source_video: Path,
+    output_path: Path,
+    intervals_s: list[tuple[float, float]],
+    fps: float = 25.0,
+) -> Optional[Path]:
+    """Build highlights.mp4 quickly AFTER annotated.mp4 closes (avoids dual competing encoders).
+
+    Merges overlapping intervals and uses a single fast ffmpeg filter_complex trim+concat pass
+    (falling back to OpenCV frame copy if ffmpeg is unavailable).
+    """
+    if not source_video.exists() or not intervals_s:
+        return None
+
+    # Merge overlapping or adjacent (<0.6s gap) highlight intervals
+    sorted_iv = sorted((max(0.0, s), max(s + 0.5, e)) for s, e in intervals_s)
+    merged: list[tuple[float, float]] = [sorted_iv[0]]
+    for s, e in sorted_iv[1:]:
+        ps, pe = merged[-1]
+        if s <= pe + 0.6:
+            merged[-1] = (ps, max(pe, e))
+        else:
+            merged.append((s, e))
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is not None:
+        parts = []
+        concat_inputs = []
+        for idx, (s, e) in enumerate(merged):
+            parts.append(f"[0:v]trim=start={s:.3f}:end={e:.3f},setpts=PTS-STARTPTS[v{idx}]")
+            concat_inputs.append(f"[v{idx}]")
+        flt = ";".join(parts) + f";{''.join(concat_inputs)}concat=n={len(merged)}:v=1:a=0[vout]"
+        cmd = [
+            ffmpeg, "-y", "-loglevel", "error",
+            "-i", str(source_video),
+            "-filter_complex", flt,
+            "-map", "[vout]",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26",
+            "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+            str(output_path),
+        ]
+        res = subprocess.run(cmd, check=False, capture_output=True)
+        if res.returncode == 0 and output_path.exists() and output_path.stat().st_size > 0:
+            return output_path
+
+    # OpenCV fallback if ffmpeg is unavailable
+    cap = cv2.VideoCapture(str(source_video))
+    if not cap.isOpened():
+        return None
+    v_fps = float(cap.get(cv2.CAP_PROP_FPS) or fps)
+    w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    wr = cv2.VideoWriter(str(output_path), cv2.VideoWriter_fourcc(*"mp4v"), v_fps, (w, h))
+    written = 0
+    try:
+        for s, e in merged:
+            f0 = max(0, int(round(s * v_fps)))
+            f1 = max(f0 + 1, int(round(e * v_fps)))
+            cap.set(cv2.CAP_PROP_POS_FRAMES, f0)
+            for _ in range(f1 - f0):
+                ok, frame = cap.read()
+                if not ok:
+                    break
+                wr.write(frame)
+                written += 1
+    finally:
+        wr.release()
+        cap.release()
+    return output_path if written > 0 else None
+
+
 def save_freeze_frame_figure(
     output_path: Path,
     pitch_config: FifaPitchConfig,
@@ -712,9 +784,10 @@ def save_freeze_frame_figure(
     pass_options: list[PassOption],
     title: str = "Tactical Freeze-Frame: Spearman Pitch Control & Passing Lanes",
     actual_receiver_id: Optional[int] = None,
+    dpi: int = 120,
 ) -> Path:
     """Save a publication-grade dark-slate matplotlib figure of a tactical moment."""
-    fig, ax = plt.subplots(figsize=(11.5, 7.2), dpi=160)
+    fig, ax = plt.subplots(figsize=(11.5, 7.2), dpi=dpi)
     fig.patch.set_facecolor("#0F172A")
     ax.set_facecolor("#16231F")
 
