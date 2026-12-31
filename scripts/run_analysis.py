@@ -45,8 +45,8 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="GPU-batched keyframe detection + smooth interpolation emitting TRUE 25 FPS H.264 video at ~25+ FPS speed",
     )
-    parser.add_argument("--detect-stride", type=int, default=2, help="Run player+ball detection every N raw frames in --fast-25fps mode")
-    parser.add_argument("--pitch-stride", type=int, default=4, help="Run 32-keypoint pitch calibration every N raw frames in --fast-25fps mode")
+    parser.add_argument("--detect-stride", type=int, default=3, help="Run player+ball detection every N raw frames in --fast-25fps mode")
+    parser.add_argument("--pitch-stride", type=int, default=6, help="Run 32-keypoint pitch calibration every N raw frames in --fast-25fps mode")
     parser.add_argument("--pc-stride", type=int, default=2, help="Recompute Spearman Pitch Control every N keyframes in --fast-25fps mode")
     parser.add_argument(
         "--full-match",

@@ -53,9 +53,14 @@ class TacticalRenderer:
         self.render_config = render_config
         self._ball_trail: deque[tuple[float, float]] = deque(maxlen=35)
         self._pc_history: deque[float] = deque(maxlen=150)
+        self._cached_pc_id: Optional[int] = None
+        self._cached_radar_bg: Optional[np.ndarray] = None
+        self._empty_radar_bg: np.ndarray = self._build_radar_bg(None)
 
     def reset_trails(self) -> None:
         self._ball_trail.clear()
+        self._cached_pc_id = None
+        self._cached_radar_bg = None
 
     def _pitch_to_radar(self, x_m: float, y_m: float, pad: int = 24) -> tuple[int, int]:
         rw = self.render_config.radar_width
@@ -64,29 +69,19 @@ class TacticalRenderer:
         py = int(pad + (y_m / self.pitch_config.width) * (rh - 2 * pad))
         return px, py
 
-    def draw_2d_radar(
-        self,
-        players: list[PlayerKinematics],
-        ball: Optional[BallState],
-        pitch_control: Optional[PitchControlSurface],
-        pass_options: list[PassOption],
-        possession: PossessionState,
-    ) -> np.ndarray:
-        """Render the 2D dark-slate FIFA pitch with Spearman Pitch Control & passing lanes."""
+    def _build_radar_bg(self, pitch_control: Optional[PitchControlSurface], pad: int = 24) -> np.ndarray:
+        """Render the Pitch Control heatmap + FIFA pitch lines (cached across interpolated frames!)."""
         rw = self.render_config.radar_width
         rh = self.render_config.radar_height
-        pad = 24
         canvas = np.full((rh, rw, 3), (24, 28, 36), dtype=np.uint8)
 
-        # Pitch interior rectangle
         x0, y0 = pad, pad
         x1, y1 = rw - pad, rh - pad
         pw, ph = x1 - x0, y1 - y0
         cv2.rectangle(canvas, (x0, y0), (x1, y1), (34, 48, 42), thickness=-1)
 
-        # 1. Spearman Pitch Control smooth heatmap overlay (masked to visible camera FOV when available)
         if pitch_control is not None:
-            p0 = pitch_control.ppcf_team0  # (ny, nx) in [0, 1]
+            p0 = pitch_control.ppcf_team0
             p0_up = cv2.resize(p0, (pw, ph), interpolation=cv2.INTER_LINEAR)
             p0_up = np.clip(p0_up, 0.0, 1.0)
 
@@ -94,7 +89,6 @@ class TacticalRenderer:
             c1 = np.array(self.render_config.team_1_color_bgr, dtype=np.float32)
             mid = np.array([34.0, 44.0, 42.0], dtype=np.float32)
 
-            # Diverging blend: team0 color -> dark neutral -> team1 color
             t0_strength = np.clip((p0_up - 0.5) * 2.0, 0.0, 1.0)[..., None]
             t1_strength = np.clip((0.5 - p0_up) * 2.0, 0.0, 1.0)[..., None]
             heat = mid * (1.0 - t0_strength - t1_strength) + c0 * t0_strength + c1 * t1_strength
@@ -111,7 +105,6 @@ class TacticalRenderer:
                 )
                 fov_mask_roi = np.zeros((ph, pw), dtype=np.float32)
                 cv2.fillPoly(fov_mask_roi, [fov_pts - np.array([x0, y0], dtype=np.int32)], 1.0)
-                # Full vivid Pitch Control inside camera FOV, subtle 14% tint outside
                 alpha_map = (0.14 + 0.48 * fov_mask_roi)[..., None]
                 blended = (1.0 - alpha_map) * roi + alpha_map * heat
                 canvas[y0:y1, x0:x1] = np.clip(blended, 0, 255).astype(np.uint8)
@@ -120,7 +113,7 @@ class TacticalRenderer:
                 blended = 0.42 * roi + 0.58 * heat
                 canvas[y0:y1, x0:x1] = np.clip(blended, 0, 255).astype(np.uint8)
 
-        # 2. Crisp FIFA pitch markings
+        # Crisp FIFA pitch markings baked into the cached radar background
         line_col = (210, 220, 228)
         verts = self.pitch_config.vertices
         for i_start, i_end in self.pitch_config.edges:
@@ -128,7 +121,6 @@ class TacticalRenderer:
             b = self._pitch_to_radar(float(verts[i_end - 1, 0]), float(verts[i_end - 1, 1]), pad)
             cv2.line(canvas, a, b, line_col, 1, cv2.LINE_AA)
 
-        # Center circle & spots
         cc = self._pitch_to_radar(self.pitch_config.length / 2.0, self.pitch_config.width / 2.0, pad)
         r_px = int((self.pitch_config.centre_circle_radius / self.pitch_config.length) * pw)
         cv2.circle(canvas, cc, r_px, line_col, 1, cv2.LINE_AA)
@@ -136,6 +128,26 @@ class TacticalRenderer:
         for spot_x in (self.pitch_config.penalty_spot_distance, self.pitch_config.length - self.pitch_config.penalty_spot_distance):
             sp = self._pitch_to_radar(spot_x, self.pitch_config.width / 2.0, pad)
             cv2.circle(canvas, sp, 2, line_col, -1, cv2.LINE_AA)
+        return canvas
+
+    def draw_2d_radar(
+        self,
+        players: list[PlayerKinematics],
+        ball: Optional[BallState],
+        pitch_control: Optional[PitchControlSurface],
+        pass_options: list[PassOption],
+        possession: PossessionState,
+    ) -> np.ndarray:
+        """Render the 2D dark-slate FIFA pitch with cached Pitch Control background."""
+        pad = 24
+        if pitch_control is None:
+            canvas = self._empty_radar_bg.copy()
+        else:
+            pc_id = id(pitch_control)
+            if pc_id != self._cached_pc_id or self._cached_radar_bg is None:
+                self._cached_radar_bg = self._build_radar_bg(pitch_control, pad=pad)
+                self._cached_pc_id = pc_id
+            canvas = self._cached_radar_bg.copy()
 
         # 3. Ball trail
         if self.render_config.show_ball_trail and len(self._ball_trail) >= 2:
@@ -261,14 +273,13 @@ class TacticalRenderer:
                 if -w_img < a[0] < 2 * w_img and -w_img < b[0] < 2 * w_img:
                     cv2.line(out, a, b, (120, 220, 180), 1, cv2.LINE_AA)
 
-        # Perspective-projected top-K passing lanes right onto the grass
+        # Perspective-projected top-K passing lanes drawn directly on grass (avoids full-frame copy+blend!)
         if (
             self.render_config.show_passing_lanes
             and homography.is_valid
             and H_p2i is not None
             and pass_options
         ):
-            overlay = out.copy()
             for opt in reversed(pass_options[:3]):
                 pts_m = np.array([opt.passer_xy, opt.receiver_xy], dtype=np.float32)
                 pts_px = PitchHomographyEstimator.transform_points(pts_m, H_p2i)
@@ -281,9 +292,8 @@ class TacticalRenderer:
                     and -200 <= p2[1] <= h_img + 200
                 ):
                     col = _risk_color_bgr(opt.interception_risk)
-                    thick = max(2, int(round((4 if opt.rank == 1 else 2) * sy)))
-                    cv2.arrowedLine(overlay, p1, p2, col, thick, cv2.LINE_AA, tipLength=0.06)
-            cv2.addWeighted(overlay, 0.72, out, 0.28, 0.0, out)
+                    thick = max(2, int(round((3 if opt.rank == 1 else 2) * sy)))
+                    cv2.arrowedLine(out, p1, p2, col, thick, cv2.LINE_AA, tipLength=0.06)
 
         # Player ground ellipses & track IDs
         for p in players:
@@ -538,9 +548,10 @@ class AsyncVideoWriter:
         self._cv_writer: Optional[cv2.VideoWriter] = None
 
         ffmpeg = shutil.which("ffmpeg") if use_h264 else None
+        self.codec_name = "mp4v"
         if ffmpeg is not None:
-            # Prefer NVIDIA hardware encoder (h264_nvenc) if available on GPU, else libx264 ultrafast
             codec_args = self._select_ffmpeg_codec(ffmpeg)
+            self.codec_name = codec_args[1]
             cmd = [
                 ffmpeg,
                 "-y",
@@ -584,7 +595,6 @@ class AsyncVideoWriter:
                 timeout=3,
             )
             if "h264_nvenc" in probe.stdout:
-                # Verify NVENC actually initializes on this machine (fails cleanly if no NVENC driver)
                 test = subprocess.run(
                     [
                         ffmpeg, "-y", "-loglevel", "error",
@@ -596,10 +606,10 @@ class AsyncVideoWriter:
                     timeout=5,
                 )
                 if test.returncode == 0:
-                    return ["-c:v", "h264_nvenc", "-preset", "p1", "-cq", "24"]
+                    return ["-c:v", "h264_nvenc", "-preset", "p1", "-cq", "27"]
         except Exception:
             pass
-        return ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "24"]
+        return ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "26"]
 
     def _worker(self) -> None:
         while True:

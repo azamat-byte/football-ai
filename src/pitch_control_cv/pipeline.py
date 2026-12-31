@@ -5,6 +5,9 @@ from __future__ import annotations
 from collections import OrderedDict, deque
 from dataclasses import dataclass
 from pathlib import Path
+import queue
+import threading
+import time
 from typing import Iterator, Optional
 
 import cv2
@@ -885,8 +888,8 @@ class FootballCVPipeline:
         self,
         video_path: Path,
         output_dir: Path,
-        detect_stride: int = 2,
-        pitch_stride: int = 4,
+        detect_stride: int = 3,
+        pitch_stride: int = 6,
         pc_stride: int = 2,
         batch_size: int = 16,
         max_frames: Optional[int] = None,
@@ -1097,6 +1100,69 @@ class FootballCVPipeline:
             disable=not show_progress,
         )
 
+        # Stage 1 Prefetch Thread: overlaps VideoDecode + GPU detect_batch(window W+1)
+        # with Stage 2 (CPU tracking/physics/render of window W) & Stage 3 (AsyncVideoWriter)!
+        prefetch_q: queue.Queue = queue.Queue(maxsize=2)
+        prefetch_err: list[BaseException] = []
+        stop_prefetch = threading.Event()
+        stage_timers = {"gpu_detect_s": 0.0, "cpu_render_s": 0.0, "t_start": time.perf_counter()}
+
+        def _prefetch_worker() -> None:
+            raw_cursor = start_raw_frame
+            raw_read_total = 0
+            try:
+                while not stop_prefetch.is_set():
+                    win_frames: list[tuple[int, np.ndarray, bool]] = []
+                    while len(win_frames) < window_raw_size:
+                        if max_frames is not None and raw_read_total >= max_frames:
+                            break
+                        ok, frame = cap.read()
+                        if not ok:
+                            break
+                        is_cut = _is_raw_cut(frame)
+                        win_frames.append((raw_cursor, frame, is_cut))
+                        raw_cursor += 1
+                        raw_read_total += 1
+
+                    if not win_frames:
+                        break
+
+                    if any(ic for _, _, ic in win_frames) and hasattr(det_backend, "reset_ball_roi"):
+                        det_backend.reset_ball_roi()  # type: ignore[attr-defined]
+
+                    kf_local_idxs: list[int] = []
+                    run_pitch_mask: list[bool] = []
+                    for li, (r_idx, _, is_cut) in enumerate(win_frames):
+                        is_last_overall = (
+                            (max_frames is not None and (raw_read_total - len(win_frames) + li + 1) >= max_frames)
+                            or (total_raw > 0 and r_idx == total_raw - 1)
+                        )
+                        if is_cut or (r_idx % detect_stride == 0) or is_last_overall:
+                            kf_local_idxs.append(li)
+                            need_pitch = is_cut or (r_idx % pitch_stride == 0) or (r_idx == start_raw_frame)
+                            run_pitch_mask.append(need_pitch)
+
+                    kf_imgs = [win_frames[li][1] for li in kf_local_idxs]
+                    kf_ridxs = [win_frames[li][0] for li in kf_local_idxs]
+
+                    t_d0 = time.perf_counter()
+                    if hasattr(det_backend, "detect_batch"):
+                        kf_dets = det_backend.detect_batch(  # type: ignore[attr-defined]
+                            kf_imgs, kf_ridxs, run_pitch_mask=run_pitch_mask
+                        )
+                    else:
+                        kf_dets = [det_backend.detect_frame(img, ridx) for img, ridx in zip(kf_imgs, kf_ridxs)]
+                    stage_timers["gpu_detect_s"] += time.perf_counter() - t_d0
+
+                    prefetch_q.put((win_frames, kf_local_idxs, run_pitch_mask, kf_imgs, kf_dets))
+            except BaseException as exc:  # pragma: no cover
+                prefetch_err.append(exc)
+            finally:
+                prefetch_q.put(None)
+
+        prefetch_thread = threading.Thread(target=_prefetch_worker, daemon=True)
+        prefetch_thread.start()
+
         prev_kf: Optional[_KeyframeState] = None
         pending_inter_frames: list[tuple[int, np.ndarray]] = []
         last_pc_surface: Optional[PitchControlSurface] = None
@@ -1106,51 +1172,17 @@ class FootballCVPipeline:
         chunk_idx = next_chunk_idx
         chunk_events: list[PassEvent] = []
         kfs_in_chunk = 0
-        raw_cursor = start_raw_frame
-        raw_read_total = 0
         last_raw_written = start_raw_frame - 1
+        emitted_video_frames = 0
 
         try:
             while True:
-                # 1. Read a bounded window of raw frames (O(1) RAM)
-                win_frames: list[tuple[int, np.ndarray, bool]] = []
-                while len(win_frames) < window_raw_size:
-                    if max_frames is not None and raw_read_total >= max_frames:
-                        break
-                    ok, frame = cap.read()
-                    if not ok:
-                        break
-                    is_cut = _is_raw_cut(frame)
-                    win_frames.append((raw_cursor, frame, is_cut))
-                    raw_cursor += 1
-                    raw_read_total += 1
-
-                if not win_frames:
+                item = prefetch_q.get()
+                if item is None:
+                    if prefetch_err:
+                        raise prefetch_err[0]
                     break
-
-                # 2. Pick player keyframes (every detect_stride + cuts + final frame) & pitch keyframes
-                kf_local_idxs: list[int] = []
-                run_pitch_mask: list[bool] = []
-                for li, (r_idx, _, is_cut) in enumerate(win_frames):
-                    is_last_overall = (
-                        (max_frames is not None and (raw_read_total - len(win_frames) + li + 1) >= max_frames)
-                        or (total_raw > 0 and r_idx == total_raw - 1)
-                    )
-                    if is_cut or (r_idx % detect_stride == 0) or is_last_overall:
-                        kf_local_idxs.append(li)
-                        need_pitch = is_cut or (r_idx % pitch_stride == 0) or (not last_h_res.is_valid)
-                        run_pitch_mask.append(need_pitch)
-
-                kf_imgs = [win_frames[li][1] for li in kf_local_idxs]
-                kf_ridxs = [win_frames[li][0] for li in kf_local_idxs]
-
-                # 3. GPU-batched detection (falls back gracefully to single-frame detect_frame)
-                if hasattr(det_backend, "detect_batch"):
-                    kf_dets = det_backend.detect_batch(  # type: ignore[attr-defined]
-                        kf_imgs, kf_ridxs, run_pitch_mask=run_pitch_mask
-                    )
-                else:
-                    kf_dets = [det_backend.detect_frame(img, ridx) for img, ridx in zip(kf_imgs, kf_ridxs)]
+                win_frames, kf_local_idxs, run_pitch_mask, kf_imgs, kf_dets = item
 
                 # Opening multi-frame warmup (avoids any 1-frame color glitch on frame 0!)
                 if not team_clf.is_fitted:
@@ -1161,7 +1193,8 @@ class FootballCVPipeline:
                     for j in range(len(kf_local_idxs))
                 }
 
-                # 4. Walk raw frames in the window, emitting smooth interpolated 25 FPS frames
+                # Walk raw frames in the window, emitting smooth interpolated 25 FPS frames
+                t_c0 = time.perf_counter()
                 for li, (r_idx, frame_bgr, pre_cut) in enumerate(win_frames):
                     if li not in kf_lookup:
                         pending_inter_frames.append((r_idx, frame_bgr))
@@ -1179,6 +1212,7 @@ class FootballCVPipeline:
                                     prev_kf.ball, prev_kf.pc_surface, prev_kf.pass_options,
                                     prev_kf.possession, None, prev_kf.recent_event,
                                 )
+                                emitted_video_frames += 1
                                 pbar.update(1)
                         pending_inter_frames.clear()
                         prev_kf = None
@@ -1190,8 +1224,6 @@ class FootballCVPipeline:
                         renderer.reset_trails()
                         team_clf.reset_votes()
                         homography_est.reset()
-                        if hasattr(det_backend, "reset_ball_roi"):
-                            det_backend.reset_ball_roi()  # type: ignore[attr-defined]
                         # Multi-frame post-cut warmup from remaining keyframes in this window!
                         _warmup_segment_from_batch(kf_imgs[j_pos:], kf_dets[j_pos:])
 
@@ -1386,6 +1418,7 @@ class FootballCVPipeline:
                                     curr_kf.ball, curr_kf.pc_surface, curr_kf.pass_options,
                                     curr_kf.possession, None, curr_kf.recent_event,
                                 )
+                            emitted_video_frames += 1
                             pbar.update(1)
                         pending_inter_frames.clear()
 
@@ -1395,9 +1428,9 @@ class FootballCVPipeline:
                         curr_kf.pc_surface, curr_kf.pass_options, curr_kf.possession,
                         curr_kf.new_event, curr_kf.recent_event,
                     )
+                    emitted_video_frames += 1
                     pbar.update(1)
 
-                    # Log telemetry on keyframes
                     exporter.add_frame(
                         frame_idx=r_idx,
                         timestamp_s=ts_s,
@@ -1443,6 +1476,7 @@ class FootballCVPipeline:
                         chunk_events.clear()
                         chunk_idx += 1
                         kfs_in_chunk = 0
+                stage_timers["cpu_render_s"] += time.perf_counter() - t_c0
 
             # Flush any trailing non-keyframe frames
             if pending_inter_frames and prev_kf is not None:
@@ -1452,15 +1486,27 @@ class FootballCVPipeline:
                         prev_kf.ball, prev_kf.pc_surface, prev_kf.pass_options,
                         prev_kf.possession, None, prev_kf.recent_event,
                     )
+                    emitted_video_frames += 1
                     pbar.update(1)
                 pending_inter_frames.clear()
         finally:
+            stop_prefetch.set()
+            prefetch_thread.join(timeout=5.0)
             pbar.close()
             cap.release()
+            codec_used = writer.codec_name if writer is not None else "none"
             if writer is not None:
                 writer.release()
             if highlights_writer is not None:
                 highlights_writer.release()
+
+        wall_s = time.perf_counter() - stage_timers["t_start"]
+        if show_progress:
+            print(
+                f"[Timing] wall={wall_s:.1f}s ({emitted_video_frames / max(wall_s, 1e-6):.1f} output FPS) | "
+                f"gpu_detect={stage_timers['gpu_detect_s']:.1f}s | cpu_track_render={stage_timers['cpu_render_s']:.1f}s | "
+                f"encoder={codec_used}"
+            )
 
         if kfs_in_chunk > 0 or chunk_events:
             exporter.flush_chunk(

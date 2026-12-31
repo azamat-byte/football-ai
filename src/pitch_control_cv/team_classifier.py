@@ -88,6 +88,26 @@ class TorsoColorTeamClassifier:
         order = np.lexsort((new_centers[:, 2], new_centers[:, 1], new_centers[:, 0]))
         return new_centers[order]
 
+    def _fit_balanced_clusters(self, X: np.ndarray) -> KMeans:
+        """Fit 2-cluster KMeans and guard against 1-outlier degenerate splits (<22% minority)."""
+        km = KMeans(n_clusters=2, n_init=10, random_state=42)
+        labels = km.fit_predict(X)
+        counts = np.bincount(labels, minlength=2)
+        if len(X) >= 8 and counts.min() < max(2, int(0.22 * len(X))):
+            # Degenerate outlier split (e.g. harsh sun glare / banner pixel):
+            # Split cleanly along 1st principal component median so both teams stay populated!
+            centered = X - X.mean(axis=0, keepdims=True)
+            _, _, vt = np.linalg.svd(centered, full_matrices=False)
+            proj = centered @ vt[0]
+            med = float(np.median(proj))
+            mask1 = proj >= med
+            if np.any(mask1) and np.any(~mask1):
+                c0 = X[~mask1].mean(axis=0)
+                c1 = X[mask1].mean(axis=0)
+                km.cluster_centers_ = np.vstack([c0, c1]).astype(X.dtype)
+        km.cluster_centers_ = self._align_centers(km.cluster_centers_)
+        return km
+
     def fit(self, crops_bgr: list[np.ndarray]) -> bool:
         """Fit 2-cluster KMeans on grass-masked CIELAB torso descriptors."""
         feats = [f for c in crops_bgr if (f := torso_cielab_feature(c)) is not None]
@@ -95,10 +115,7 @@ class TorsoColorTeamClassifier:
             return False
 
         X = np.vstack(feats)
-        km = KMeans(n_clusters=2, n_init=10, random_state=42)
-        km.fit(X)
-        km.cluster_centers_ = self._align_centers(km.cluster_centers_)
-        self._kmeans = km
+        self._kmeans = self._fit_balanced_clusters(X)
         return True
 
     def predict_raw(self, crops_bgr: list[np.ndarray]) -> np.ndarray:
@@ -283,10 +300,8 @@ class SigLIPTeamClassifier(TorsoColorTeamClassifier):
         emb = self._embed(valid)
         n_comp = min(8, len(valid) - 1, emb.shape[1])
         self._pca = self._pca_cls(n_components=n_comp, random_state=42)
-        proj = self._pca.fit_transform(emb)
-        km = KMeans(n_clusters=2, n_init=10, random_state=42).fit(proj)
-        km.cluster_centers_ = self._align_centers(km.cluster_centers_)
-        self._kmeans = km
+        proj = self._pca.fit_transform(emb).astype(np.float32)
+        self._kmeans = self._fit_balanced_clusters(proj)
         return True
 
     def predict_raw(self, crops_bgr: list[np.ndarray]) -> np.ndarray:

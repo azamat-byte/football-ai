@@ -78,6 +78,14 @@ def test_white_vs_black_jerseys_in_shadow_and_refit_stability() -> None:
     preds_after = clf.predict_raw(crops)
     assert float(np.mean(preds_before == preds_after)) == 1.0
 
+    # Outlier stress test: adding an extreme glare outlier must NOT collapse KMeans into 95% vs 5%
+    glare = np.full((40, 30, 3), (255, 255, 255), dtype=np.uint8)
+    clf2 = TorsoColorTeamClassifier(TeamClassifierConfig())
+    assert clf2.fit(crops + [glare])
+    preds_out = clf2.predict_raw(crops)
+    counts = np.bincount(preds_out, minlength=2)
+    assert counts.min() >= 14  # both teams remain cleanly populated!
+
 
 def test_high_signal_highlight_filter() -> None:
     routine = PassEvent(1, 0, 15, 1, 2, 0, "completed", 7.5, 0.02, 0.4, 0, False, 2, 0.02, 0.4, False, 0.0, True)
