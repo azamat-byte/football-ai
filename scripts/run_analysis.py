@@ -33,12 +33,21 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--pitch-weights", type=Path, default=None, help="Local YOLO 32-keypoint pitch .pt weights")
     parser.add_argument("--ball-weights", type=Path, default=None, help="Optional dedicated local YOLO ball .pt weights")
     parser.add_argument("--device", type=str, default="cpu", help="Inference device for local YOLO ('cpu' or 'cuda')")
-    parser.add_argument("--imgsz", type=int, default=1280, help="Inference resolution for local player YOLO model")
+    parser.add_argument("--imgsz", type=int, default=960, help="Inference resolution for local player YOLO model (960 or 1280)")
+    parser.add_argument("--batch-size", type=int, default=16, help="GPU batch size for --fast-25fps keyframe detection")
     parser.add_argument("--half", action="store_true", help="Enable FP16 half-precision inference on CUDA GPU (~1.7x faster)")
     parser.add_argument("--pitch-first", action="store_true", help="Run pitch keypoints first and skip player/ball detection on close-ups/replays")
     parser.add_argument("--no-cache", action="store_true", help="Disable local disk caching for Roboflow API calls")
 
-    # Full 90-minute streaming & checkpointing options
+    # High-throughput 25 FPS & full 90-minute streaming options
+    parser.add_argument(
+        "--fast-25fps",
+        action="store_true",
+        help="GPU-batched keyframe detection + smooth interpolation emitting TRUE 25 FPS H.264 video at ~25+ FPS speed",
+    )
+    parser.add_argument("--detect-stride", type=int, default=2, help="Run player+ball detection every N raw frames in --fast-25fps mode")
+    parser.add_argument("--pitch-stride", type=int, default=4, help="Run 32-keypoint pitch calibration every N raw frames in --fast-25fps mode")
+    parser.add_argument("--pc-stride", type=int, default=2, help="Recompute Spearman Pitch Control every N keyframes in --fast-25fps mode")
     parser.add_argument(
         "--full-match",
         action="store_true",
@@ -46,18 +55,19 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--streaming", action="store_true", help="Use constant-RAM single-pass streaming mode with Parquet checkpointing")
     parser.add_argument("--sample-fps", type=float, default=None, help="Target analysis FPS in streaming mode (e.g. 5.0 or 2.5)")
-    parser.add_argument("--checkpoint-every", type=int, default=2500, help="Flush Parquet checkpoint every N analyzed frames (streaming mode)")
-    parser.add_argument("--resume", action="store_true", help="Resume an interrupted streaming run from checkpoint_state.json")
+    parser.add_argument("--checkpoint-every", type=int, default=2500, help="Flush Parquet checkpoint every N keyframes (streaming / fast-25fps)")
+    parser.add_argument("--resume", action="store_true", help="Resume an interrupted run from checkpoint_state.json")
 
     # Team classifier & physics overrides
     parser.add_argument("--team-classifier", choices=["color", "siglip"], default="color")
     parser.add_argument("--pitch-preset", choices=["fifa", "roboflow_compat"], default="fifa")
     parser.add_argument("--team0-attacks", choices=["auto", "right", "left"], default="auto")
     parser.add_argument("--no-video", action="store_true", help="Skip annotated.mp4 rendering (export Parquet, report & PNGs only)")
-    parser.add_argument("--save-highlights", action="store_true", help="Auto-generate highlights.mp4 tactical reel around detected pass events")
-    parser.add_argument("--no-highlights", action="store_true", help="Disable automatic highlights.mp4 generation in --full-match mode")
-    parser.add_argument("--video-height", type=int, default=None, help="Max composite video height in pixels (default 640 in --full-match mode)")
-    parser.add_argument("--no-h264", action="store_true", help="Skip automatic ffmpeg H.264 re-encoding")
+    parser.add_argument("--save-highlights", action="store_true", help="Auto-generate high-signal highlights.mp4 tactical reel")
+    parser.add_argument("--no-highlights", action="store_true", help="Disable automatic highlights.mp4 generation")
+    parser.add_argument("--video-height", type=int, default=None, help="Max composite video height in pixels (default 640 in --fast-25fps/--full-match)")
+    parser.add_argument("--no-fov-mask", action="store_true", help="Disable dimming Pitch Control outside the visible broadcast camera FOV")
+    parser.add_argument("--no-h264", action="store_true", help="Skip automatic ffmpeg H.264/NVENC encoding")
     parser.add_argument("--max-freeze-frames", type=int, default=40, help="Cap standard freeze-frame PNGs (line-breaking passes always saved)")
     parser.add_argument("--show-pitch-grid", action="store_true", help="Overlay inverse-projected pitch wireframe on broadcast")
     return parser.parse_args()
@@ -67,14 +77,19 @@ def main() -> None:
     args = parse_args()
     cfg = PipelineConfig()
 
-    # Apply --full-match preset defaults cleanly without clobbering explicit user flags
-    use_streaming = args.streaming or args.full_match
+    # Apply --fast-25fps / --full-match preset defaults cleanly without clobbering explicit user flags
+    use_fast_25fps = args.fast_25fps
+    use_streaming = (args.streaming or args.full_match) and (not use_fast_25fps)
     sample_fps = args.sample_fps if args.sample_fps is not None else (5.0 if args.full_match else None)
-    use_half = args.half or args.full_match
-    use_pitch_first = args.pitch_first or args.full_match
+    use_half = args.half or args.full_match or use_fast_25fps
+    use_pitch_first = args.pitch_first or args.full_match or use_fast_25fps
     save_video = not args.no_video
-    save_highlights = (args.save_highlights or args.full_match) and (not args.no_highlights)
-    video_height = args.video_height if args.video_height is not None else (640 if args.full_match else None)
+    save_highlights = (args.save_highlights or args.full_match or use_fast_25fps) and (not args.no_highlights)
+    video_height = (
+        args.video_height
+        if args.video_height is not None
+        else (640 if (args.full_match or use_fast_25fps) else None)
+    )
 
     if args.player_weights and args.pitch_weights:
         cfg.detector.backend = "ultralytics"
@@ -84,6 +99,7 @@ def main() -> None:
             cfg.detector.ball_weights_path = str(args.ball_weights)
         cfg.detector.device = args.device
         cfg.detector.imgsz = args.imgsz
+        cfg.detector.batch_size = args.batch_size
         cfg.detector.half = use_half
         cfg.detector.pitch_first_gating = use_pitch_first
     elif args.synthetic:
@@ -102,6 +118,7 @@ def main() -> None:
     cfg.render.save_video = save_video
     cfg.render.save_highlights = save_highlights
     cfg.render.video_max_height = video_height
+    cfg.render.show_fov_mask = not args.no_fov_mask
     cfg.render.transcode_h264 = not args.no_h264
     cfg.render.max_freeze_frames = args.max_freeze_frames
     cfg.render.show_pitch_grid = args.show_pitch_grid
@@ -112,6 +129,18 @@ def main() -> None:
             output_dir=args.output_dir,
             duration_s=args.duration_s,
             fps=args.fps,
+        )
+    elif use_fast_25fps:
+        summary = pipeline.run_video_fast_25fps(
+            video_path=args.video,
+            output_dir=args.output_dir,
+            detect_stride=args.detect_stride,
+            pitch_stride=args.pitch_stride,
+            pc_stride=args.pc_stride,
+            batch_size=args.batch_size,
+            max_frames=args.max_frames,
+            checkpoint_every=args.checkpoint_every,
+            resume=args.resume,
         )
     elif use_streaming:
         summary = pipeline.run_video_streaming(

@@ -36,9 +36,10 @@ class DetectorConfig(BaseModel):
     ball_weights_path: Optional[str] = None
     device: str = "cpu"
     half: bool = False
+    batch_size: int = 8
     pitch_first_gating: bool = False
     pitch_gate_min_keypoints: int = 4
-    imgsz: int = 1280
+    imgsz: int = 960
     player_confidence: float = 0.30
     ball_confidence: float = 0.20
     keypoint_confidence: float = 0.50
@@ -124,11 +125,13 @@ class RenderConfig(BaseModel):
     referee_color_bgr: tuple[int, int, int] = (50, 215, 250)  # Gold/Yellow (BGR)
     save_video: bool = True
     save_highlights: bool = False
-    video_max_height: Optional[int] = None   # e.g. 640 for compact 90-min annotated MP4
+    video_max_height: Optional[int] = None   # e.g. 640 or 720 for compact fast MP4
+    show_fov_mask: bool = True               # dim Pitch Control outside visible broadcast camera FOV
     highlight_pre_s: float = 2.5
     highlight_post_s: float = 2.0
-    max_highlight_clips: int = 30
-    transcode_h264: bool = True              # auto-transcode to web H.264 if ffmpeg is available
+    max_highlight_clips: int = 20
+    highlight_min_distance_m: float = 16.0   # high-signal highlight threshold for non-LB passes
+    transcode_h264: bool = True              # auto-transcode/encode web H.264 (NVENC or libx264)
     save_freeze_frames: bool = True
     max_freeze_frames: Optional[int] = 40
 

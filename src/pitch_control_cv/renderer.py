@@ -4,15 +4,17 @@ from __future__ import annotations
 
 from collections import deque
 from pathlib import Path
+import queue
 import shutil
 import subprocess
+import threading
 from typing import Optional
 
 import cv2
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from matplotlib.patches import Arc, Circle, Rectangle
+from matplotlib.patches import Circle, Polygon
 import numpy as np
 
 from .config import RenderConfig
@@ -82,10 +84,10 @@ class TacticalRenderer:
         pw, ph = x1 - x0, y1 - y0
         cv2.rectangle(canvas, (x0, y0), (x1, y1), (34, 48, 42), thickness=-1)
 
-        # 1. Spearman Pitch Control smooth heatmap overlay
+        # 1. Spearman Pitch Control smooth heatmap overlay (masked to visible camera FOV when available)
         if pitch_control is not None:
             p0 = pitch_control.ppcf_team0  # (ny, nx) in [0, 1]
-            p0_up = cv2.resize(p0, (pw, ph), interpolation=cv2.INTER_CUBIC)
+            p0_up = cv2.resize(p0, (pw, ph), interpolation=cv2.INTER_LINEAR)
             p0_up = np.clip(p0_up, 0.0, 1.0)
 
             c0 = np.array(self.render_config.team_0_color_bgr, dtype=np.float32)
@@ -93,14 +95,30 @@ class TacticalRenderer:
             mid = np.array([34.0, 44.0, 42.0], dtype=np.float32)
 
             # Diverging blend: team0 color -> dark neutral -> team1 color
-            heat = np.empty((ph, pw, 3), dtype=np.float32)
             t0_strength = np.clip((p0_up - 0.5) * 2.0, 0.0, 1.0)[..., None]
             t1_strength = np.clip((0.5 - p0_up) * 2.0, 0.0, 1.0)[..., None]
             heat = mid * (1.0 - t0_strength - t1_strength) + c0 * t0_strength + c1 * t1_strength
 
             roi = canvas[y0:y1, x0:x1].astype(np.float32)
-            blended = 0.42 * roi + 0.58 * heat
-            canvas[y0:y1, x0:x1] = np.clip(blended, 0, 255).astype(np.uint8)
+            if (
+                self.render_config.show_fov_mask
+                and pitch_control.fov_polygon_m is not None
+                and len(pitch_control.fov_polygon_m) >= 3
+            ):
+                fov_pts = np.array(
+                    [self._pitch_to_radar(float(pt[0]), float(pt[1]), pad) for pt in pitch_control.fov_polygon_m],
+                    dtype=np.int32,
+                )
+                fov_mask_roi = np.zeros((ph, pw), dtype=np.float32)
+                cv2.fillPoly(fov_mask_roi, [fov_pts - np.array([x0, y0], dtype=np.int32)], 1.0)
+                # Full vivid Pitch Control inside camera FOV, subtle 14% tint outside
+                alpha_map = (0.14 + 0.48 * fov_mask_roi)[..., None]
+                blended = (1.0 - alpha_map) * roi + alpha_map * heat
+                canvas[y0:y1, x0:x1] = np.clip(blended, 0, 255).astype(np.uint8)
+                cv2.polylines(canvas, [fov_pts], True, (220, 232, 245), 1, cv2.LINE_AA)
+            else:
+                blended = 0.42 * roi + 0.58 * heat
+                canvas[y0:y1, x0:x1] = np.clip(blended, 0, 255).astype(np.uint8)
 
         # 2. Crisp FIFA pitch markings
         line_col = (210, 220, 228)
@@ -205,15 +223,37 @@ class TacticalRenderer:
         homography: HomographyResult,
         pass_options: list[PassOption],
         possession: PossessionState,
+        target_height: Optional[int] = None,
     ) -> np.ndarray:
-        """Draw team ellipses, perspective-projected passing lanes, and ball marker on broadcast."""
-        out = frame_bgr.copy()
+        """Draw team ellipses, perspective-projected passing lanes, and ball marker on broadcast.
+
+        When ``target_height`` is smaller than the input height, resizes the frame FIRST before
+        drawing overlays (~3x fewer pixels to blend and copy!).
+        """
+        orig_h, orig_w = frame_bgr.shape[:2]
+        if target_height is not None and orig_h > target_height:
+            scale = float(target_height) / float(orig_h)
+            new_w = max(2, int(round(orig_w * scale)) // 2 * 2)
+            new_h = max(2, int(target_height) // 2 * 2)
+            out = cv2.resize(frame_bgr, (new_w, new_h), interpolation=cv2.INTER_AREA)
+            sx = new_w / float(orig_w)
+            sy = new_h / float(orig_h)
+        else:
+            out = frame_bgr.copy()
+            sx, sy = 1.0, 1.0
+
         h_img, w_img = out.shape[:2]
+        S_mat = np.diag([sx, sy, 1.0]) if (sx != 1.0 or sy != 1.0) else None
+        H_p2i = (
+            (S_mat @ homography.H_pitch_to_img)
+            if (S_mat is not None and homography.H_pitch_to_img is not None)
+            else homography.H_pitch_to_img
+        )
 
         # Optional inverse-projected pitch wireframe for visual calibration check
-        if self.render_config.show_pitch_grid and homography.is_valid and homography.H_pitch_to_img is not None:
+        if self.render_config.show_pitch_grid and homography.is_valid and H_p2i is not None:
             verts_px = PitchHomographyEstimator.transform_points(
-                self.pitch_config.vertices, homography.H_pitch_to_img
+                self.pitch_config.vertices, H_p2i
             )
             for i_start, i_end in self.pitch_config.edges:
                 a = tuple(np.round(verts_px[i_start - 1]).astype(int))
@@ -225,13 +265,13 @@ class TacticalRenderer:
         if (
             self.render_config.show_passing_lanes
             and homography.is_valid
-            and homography.H_pitch_to_img is not None
+            and H_p2i is not None
             and pass_options
         ):
             overlay = out.copy()
             for opt in reversed(pass_options[:3]):
                 pts_m = np.array([opt.passer_xy, opt.receiver_xy], dtype=np.float32)
-                pts_px = PitchHomographyEstimator.transform_points(pts_m, homography.H_pitch_to_img)
+                pts_px = PitchHomographyEstimator.transform_points(pts_m, H_p2i)
                 p1 = tuple(np.round(pts_px[0]).astype(int))
                 p2 = tuple(np.round(pts_px[1]).astype(int))
                 if (
@@ -241,15 +281,15 @@ class TacticalRenderer:
                     and -200 <= p2[1] <= h_img + 200
                 ):
                     col = _risk_color_bgr(opt.interception_risk)
-                    thick = 4 if opt.rank == 1 else 2
+                    thick = max(2, int(round((4 if opt.rank == 1 else 2) * sy)))
                     cv2.arrowedLine(overlay, p1, p2, col, thick, cv2.LINE_AA, tipLength=0.06)
             cv2.addWeighted(overlay, 0.72, out, 0.28, 0.0, out)
 
         # Player ground ellipses & track IDs
         for p in players:
             x1, y1, x2, y2 = p.bbox_xyxy
-            bw = max(int(x2 - x1), 10)
-            cx, cy = int(round(p.foot_px[0])), int(round(p.foot_px[1]))
+            bw = max(int(round((x2 - x1) * sx)), 8)
+            cx, cy = int(round(p.foot_px[0] * sx)), int(round(p.foot_px[1] * sy))
             if p.team_id == 0:
                 col = self.render_config.team_0_color_bgr
             elif p.team_id == 1:
@@ -261,7 +301,7 @@ class TacticalRenderer:
             cv2.ellipse(
                 out,
                 (cx, cy),
-                (max(bw // 2, 10), max(int(bw * 0.20), 5)),
+                (max(bw // 2, 8), max(int(bw * 0.22), 4)),
                 0.0,
                 -45.0,
                 235.0,
@@ -270,13 +310,13 @@ class TacticalRenderer:
                 cv2.LINE_AA,
             )
             label = f"#{p.tracker_id}"
-            cv2.rectangle(out, (cx - 16, cy + 5), (cx + 16, cy + 20), col, -1)
+            cv2.rectangle(out, (cx - 15, cy + 4), (cx + 15, cy + 18), col, -1)
             cv2.putText(
                 out,
                 label,
-                (cx - 13, cy + 16),
+                (cx - 12, cy + 14),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.38,
+                0.35,
                 (255, 255, 255),
                 1,
                 cv2.LINE_AA,
@@ -284,16 +324,16 @@ class TacticalRenderer:
 
         # Ball pointer triangle
         if ball is not None:
-            bpx = ball.pixel_xy
-            if bpx is None and homography.is_valid and homography.H_pitch_to_img is not None:
+            bpx = (ball.pixel_xy[0] * sx, ball.pixel_xy[1] * sy) if ball.pixel_xy is not None else None
+            if bpx is None and homography.is_valid and H_p2i is not None:
                 proj = PitchHomographyEstimator.transform_points(
-                    ball.pos[None, :], homography.H_pitch_to_img
+                    ball.pos[None, :], H_p2i
                 )[0]
                 bpx = (float(proj[0]), float(proj[1]))
             if bpx is not None:
                 bx, by = int(round(bpx[0])), int(round(bpx[1]))
                 if 0 <= bx < w_img and 0 <= by < h_img:
-                    tri = np.array([[bx, by - 8], [bx - 8, by - 22], [bx + 8, by - 22]], dtype=np.int32)
+                    tri = np.array([[bx, by - 6], [bx - 7, by - 18], [bx + 7, by - 18]], dtype=np.int32)
                     cv2.fillPoly(out, [tri], (40, 235, 255))
                     cv2.polylines(out, [tri], True, (20, 20, 20), 1, cv2.LINE_AA)
 
@@ -317,8 +357,17 @@ class TacticalRenderer:
         if pitch_control is not None:
             self._pc_history.append(pitch_control.team0_control_pct)
 
+        # Pre-resize broadcast BEFORE drawing overlays when video_max_height is configured (~3x faster!)
+        min_panel_h = self.render_config.radar_height + 220
+        target_h = (
+            max(int(self.render_config.video_max_height), min_panel_h) // 2 * 2
+            if self.render_config.video_max_height is not None
+            else None
+        )
+
         annotated = self.annotate_broadcast(
-            frame_bgr, players, ball, homography, pass_options, possession
+            frame_bgr, players, ball, homography, pass_options, possession,
+            target_height=target_h,
         )
         radar = self.draw_2d_radar(
             players, ball, pitch_control, pass_options, possession
@@ -327,10 +376,10 @@ class TacticalRenderer:
         # Build right-side tactical dashboard column (radar + live HUD + PC sparkline)
         bh, bw = annotated.shape[:2]
         rw = self.render_config.radar_width
-        panel_h = max(bh, self.render_config.radar_height + 220)
+        panel_h = max(bh, min_panel_h)
         if bh != panel_h:
             scale = panel_h / bh
-            annotated = cv2.resize(annotated, (int(bw * scale), panel_h), interpolation=cv2.INTER_AREA)
+            annotated = cv2.resize(annotated, (max(2, int(bw * scale) // 2 * 2), panel_h), interpolation=cv2.INTER_AREA)
             bh, bw = annotated.shape[:2]
 
         sidebar = np.full((panel_h, rw, 3), (18, 22, 30), dtype=np.uint8)
@@ -353,18 +402,18 @@ class TacticalRenderer:
         if pitch_control is not None:
             t0_pc = pitch_control.team0_control_pct
             t1_pc = pitch_control.team1_control_pct
-            # Pitch Control bar
             bar_x, bar_w, bar_h = 18, rw - 36, 16
             split = int(bar_w * (t0_pc / 100.0))
             cv2.rectangle(sidebar, (bar_x, y_cur), (bar_x + split, y_cur + bar_h), self.render_config.team_0_color_bgr, -1)
             cv2.rectangle(sidebar, (bar_x + split, y_cur), (bar_x + bar_w, y_cur + bar_h), self.render_config.team_1_color_bgr, -1)
             y_cur += 32
+            fov_lbl = " (FOV)" if pitch_control.fov_mask is not None else ""
             cv2.putText(
                 sidebar,
-                f"Pitch Control:  Team A {t0_pc:4.1f}%  vs  Team B {t1_pc:4.1f}%",
+                f"Pitch Control{fov_lbl}:  Team A {t0_pc:4.1f}%  vs  Team B {t1_pc:4.1f}%",
                 (18, y_cur),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.46,
+                0.45,
                 (235, 240, 245),
                 1,
                 cv2.LINE_AA,
@@ -382,7 +431,6 @@ class TacticalRenderer:
             )
             y_cur += 26
 
-        # Possession & Best Pass Option
         if possession.carrier_id is not None:
             team_lbl = "Team A" if possession.team_id == 0 else "Team B"
             cv2.putText(
@@ -438,7 +486,6 @@ class TacticalRenderer:
             )
             y_cur += 22
 
-        # Mini Pitch Control timeline sparkline at bottom of sidebar
         if len(self._pc_history) >= 2 and y_cur + 55 < panel_h:
             sx0, sx1 = 18, rw - 18
             sy0, sy1 = panel_h - 62, panel_h - 16
@@ -455,14 +502,138 @@ class TacticalRenderer:
                 cv2.line(sidebar, pts[i - 1], pts[i], self.render_config.team_0_color_bgr, 2, cv2.LINE_AA)
 
         composite = np.hstack([annotated, sidebar])
+        # Final clamp if video_max_height < min_panel_h (e.g., 480p in tests)
         max_h = self.render_config.video_max_height
         if max_h is not None and composite.shape[0] > max_h:
             scale = max_h / composite.shape[0]
-            # Keep even width/height for H.264 yuv420p compatibility
             new_w = max(2, int(round(composite.shape[1] * scale)) // 2 * 2)
             new_h = max(2, int(max_h) // 2 * 2)
             composite = cv2.resize(composite, (new_w, new_h), interpolation=cv2.INTER_AREA)
         return composite
+
+
+class AsyncVideoWriter:
+    """Background-threaded H.264 video writer (ffmpeg NVENC/libx264 pipe or OpenCV fallback).
+
+    Encodes frames asynchronously on a worker thread so video writing overlaps 100% with
+    GPU inference and physics, producing instant web-ready H.264 with zero post-pass wait.
+    """
+
+    def __init__(
+        self,
+        output_path: Path,
+        fps: float,
+        width: int,
+        height: int,
+        use_h264: bool = True,
+        queue_size: int = 48,
+    ) -> None:
+        self.output_path = Path(output_path)
+        self.output_path.parent.mkdir(parents=True, exist_ok=True)
+        self.width = int(width) // 2 * 2
+        self.height = int(height) // 2 * 2
+        self.fps = float(fps)
+        self._queue: queue.Queue[Optional[np.ndarray]] = queue.Queue(maxsize=queue_size)
+        self._proc: Optional[subprocess.Popen] = None
+        self._cv_writer: Optional[cv2.VideoWriter] = None
+
+        ffmpeg = shutil.which("ffmpeg") if use_h264 else None
+        if ffmpeg is not None:
+            # Prefer NVIDIA hardware encoder (h264_nvenc) if available on GPU, else libx264 ultrafast
+            codec_args = self._select_ffmpeg_codec(ffmpeg)
+            cmd = [
+                ffmpeg,
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "bgr24",
+                "-s",
+                f"{self.width}x{self.height}",
+                "-r",
+                f"{self.fps:.3f}",
+                "-i",
+                "-",
+                *codec_args,
+                "-pix_fmt",
+                "yuv420p",
+                "-movflags",
+                "+faststart",
+                str(self.output_path),
+            ]
+            self._proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        else:
+            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+            self._cv_writer = cv2.VideoWriter(
+                str(self.output_path), fourcc, self.fps, (self.width, self.height)
+            )
+
+        self._thread = threading.Thread(target=self._worker, daemon=True)
+        self._thread.start()
+
+    @staticmethod
+    def _select_ffmpeg_codec(ffmpeg: str) -> list[str]:
+        try:
+            probe = subprocess.run(
+                [ffmpeg, "-hide_banner", "-encoders"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=3,
+            )
+            if "h264_nvenc" in probe.stdout:
+                # Verify NVENC actually initializes on this machine (fails cleanly if no NVENC driver)
+                test = subprocess.run(
+                    [
+                        ffmpeg, "-y", "-loglevel", "error",
+                        "-f", "lavfi", "-i", "color=c=black:s=64x64:d=0.04",
+                        "-c:v", "h264_nvenc", "-f", "null", "-",
+                    ],
+                    capture_output=True,
+                    check=False,
+                    timeout=5,
+                )
+                if test.returncode == 0:
+                    return ["-c:v", "h264_nvenc", "-preset", "p1", "-cq", "24"]
+        except Exception:
+            pass
+        return ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "24"]
+
+    def _worker(self) -> None:
+        while True:
+            frame = self._queue.get()
+            if frame is None:
+                self._queue.task_done()
+                break
+            try:
+                if frame.shape[1] != self.width or frame.shape[0] != self.height:
+                    frame = cv2.resize(frame, (self.width, self.height), interpolation=cv2.INTER_AREA)
+                if self._proc is not None and self._proc.stdin is not None:
+                    self._proc.stdin.write(np.ascontiguousarray(frame).tobytes())
+                elif self._cv_writer is not None:
+                    self._cv_writer.write(frame)
+            except BrokenPipeError:
+                pass
+            finally:
+                self._queue.task_done()
+
+    def write(self, frame: np.ndarray) -> None:
+        self._queue.put(frame)
+
+    def release(self) -> None:
+        self._queue.put(None)
+        self._thread.join()
+        if self._proc is not None:
+            if self._proc.stdin is not None:
+                try:
+                    self._proc.stdin.close()
+                except Exception:
+                    pass
+            self._proc.wait()
+        if self._cv_writer is not None:
+            self._cv_writer.release()
 
 
 def add_highlight_banner(frame_bgr: np.ndarray, text: str) -> np.ndarray:
@@ -539,19 +710,46 @@ def save_freeze_frame_figure(
 
     L, W = pitch_config.length, pitch_config.width
 
-    # 1. Pitch Control contour/heatmap
+    # 1. Pitch Control contour/heatmap (dimmed outside visible broadcast FOV when available)
     if pitch_control is not None:
-        ax.imshow(
-            pitch_control.ppcf_team0,
-            extent=(0.0, L, W, 0.0),
-            origin="upper",
-            cmap="coolwarm_r",
-            vmin=0.0,
-            vmax=1.0,
-            alpha=0.58,
-            interpolation="bicubic",
-            zorder=1,
-        )
+        if pitch_control.fov_mask is not None:
+            alpha_arr = np.where(pitch_control.fov_mask, 0.62, 0.14).astype(np.float32)
+            ax.imshow(
+                pitch_control.ppcf_team0,
+                extent=(0.0, L, W, 0.0),
+                origin="upper",
+                cmap="coolwarm_r",
+                vmin=0.0,
+                vmax=1.0,
+                alpha=alpha_arr,
+                interpolation="bicubic",
+                zorder=1,
+            )
+            if pitch_control.fov_polygon_m is not None and len(pitch_control.fov_polygon_m) >= 3:
+                ax.add_patch(
+                    Polygon(
+                        pitch_control.fov_polygon_m,
+                        closed=True,
+                        fill=False,
+                        edgecolor="#E2E8F0",
+                        lw=1.3,
+                        ls="--",
+                        alpha=0.75,
+                        zorder=2,
+                    )
+                )
+        else:
+            ax.imshow(
+                pitch_control.ppcf_team0,
+                extent=(0.0, L, W, 0.0),
+                origin="upper",
+                cmap="coolwarm_r",
+                vmin=0.0,
+                vmax=1.0,
+                alpha=0.58,
+                interpolation="bicubic",
+                zorder=1,
+            )
 
     # 2. FIFA Pitch lines
     verts = pitch_config.vertices

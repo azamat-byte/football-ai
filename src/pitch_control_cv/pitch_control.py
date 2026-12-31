@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Optional
 
+import cv2
 import numpy as np
 
 from .config import PhysicsConfig
@@ -20,10 +21,12 @@ class PitchControlSurface:
     grid_y: np.ndarray               # (ny,) cell center y coordinates [m]
     ppcf_team0: np.ndarray           # (ny, nx) float32 in [0, 1]
     ppcf_team1: np.ndarray           # (ny, nx) float32 in [0, 1]
-    team0_control_pct: float         # overall pitch share [0, 100]
-    team1_control_pct: float         # overall pitch share [0, 100]
+    team0_control_pct: float         # overall (or visible-FOV) pitch share [0, 100]
+    team1_control_pct: float         # overall (or visible-FOV) pitch share [0, 100]
     team0_att_third_pct: float       # team 0 control in its attacking third [0, 100]
     team1_att_third_pct: float       # team 1 control in its attacking third [0, 100]
+    fov_mask: Optional[np.ndarray] = None  # (ny, nx) bool mask inside live camera FOV
+    fov_polygon_m: Optional[np.ndarray] = None  # (K, 2) float32 visible pitch polygon [m]
 
     def sample_at(self, x: float, y: float, team_id: int) -> float:
         """Bilinear interpolation of Pitch Control probability for team_id at (x, y)."""
@@ -54,12 +57,34 @@ class PitchControlSurface:
         return float((1.0 - wy) * top + wy * bot)
 
 
+def _rasterize_fov_mask(
+    fov_polygon_m: Optional[np.ndarray],
+    gx: np.ndarray,
+    gy: np.ndarray,
+    pitch_config: FifaPitchConfig,
+) -> Optional[np.ndarray]:
+    """Rasterize a metric camera FOV polygon onto the (ny, nx) Pitch Control grid."""
+    if fov_polygon_m is None or len(fov_polygon_m) < 3:
+        return None
+    nx, ny = len(gx), len(gy)
+    mask = np.zeros((ny, nx), dtype=np.uint8)
+    poly_grid = np.empty_like(fov_polygon_m, dtype=np.float32)
+    poly_grid[:, 0] = (fov_polygon_m[:, 0] / pitch_config.length) * (nx - 1)
+    poly_grid[:, 1] = (fov_polygon_m[:, 1] / pitch_config.width) * (ny - 1)
+    cv2.fillPoly(mask, [np.round(poly_grid).astype(np.int32)], 1)
+    bool_mask = mask.astype(bool)
+    if np.count_nonzero(bool_mask) < max(8, int(0.05 * nx * ny)):
+        return None
+    return bool_mask
+
+
 def compute_pitch_control(
     players: list[PlayerKinematics],
     ball_pos: Optional[np.ndarray],
     pitch_config: FifaPitchConfig,
     physics_config: PhysicsConfig,
     team_0_attacks_right: bool = True,
+    fov_polygon_m: Optional[np.ndarray] = None,
 ) -> PitchControlSurface:
     """Compute Spearman (2018) Potential Pitch Control Field (PPCF) on a (ny, nx) grid.
 
@@ -184,17 +209,27 @@ def compute_pitch_control(
         p0 = np.clip(p0, 0.0, 1.0).astype(np.float32)
         p1 = (1.0 - p0).astype(np.float32)
 
-    # Summary metrics
-    t0_pct = float(p0.mean() * 100.0)
+    # Summary metrics (restricted to visible camera FOV when available so off-screen blind areas don't skew %)
+    fov_mask = _rasterize_fov_mask(fov_polygon_m, gx, gy, pitch_config)
+    if fov_mask is not None:
+        t0_pct = float(p0[fov_mask].mean() * 100.0)
+    else:
+        t0_pct = float(p0.mean() * 100.0)
     t1_pct = float(100.0 - t0_pct)
 
     third_left = gx <= (pitch_config.length / 3.0)
     third_right = gx >= (2.0 * pitch_config.length / 3.0)
-    t0_att_mask = third_right if team_0_attacks_right else third_left
-    t1_att_mask = third_left if team_0_attacks_right else third_right
+    t0_att_col = third_right if team_0_attacks_right else third_left
+    t1_att_col = third_left if team_0_attacks_right else third_right
 
-    t0_att_pct = float(p0[:, t0_att_mask].mean() * 100.0)
-    t1_att_pct = float(p1[:, t1_att_mask].mean() * 100.0)
+    if fov_mask is not None:
+        m0 = fov_mask & t0_att_col[None, :]
+        m1 = fov_mask & t1_att_col[None, :]
+        t0_att_pct = float(p0[m0].mean() * 100.0) if np.any(m0) else float(p0[:, t0_att_col].mean() * 100.0)
+        t1_att_pct = float(p1[m1].mean() * 100.0) if np.any(m1) else float(p1[:, t1_att_col].mean() * 100.0)
+    else:
+        t0_att_pct = float(p0[:, t0_att_col].mean() * 100.0)
+        t1_att_pct = float(p1[:, t1_att_col].mean() * 100.0)
 
     return PitchControlSurface(
         grid_x=gx,
@@ -205,4 +240,6 @@ def compute_pitch_control(
         team1_control_pct=t1_pct,
         team0_att_third_pct=t0_att_pct,
         team1_att_third_pct=t1_att_pct,
+        fov_mask=fov_mask,
+        fov_polygon_m=fov_polygon_m,
     )

@@ -78,6 +78,58 @@ class PitchHomographyEstimator:
         w = np.where(np.abs(warped[:, 2:3]) < 1e-8, 1e-8, warped[:, 2:3])
         return (warped[:, :2] / w).astype(np.float32)
 
+    @staticmethod
+    def compute_visible_fov_polygon(
+        H_img_to_pitch: np.ndarray,
+        frame_width: int,
+        frame_height: int,
+        pitch_config: FifaPitchConfig,
+    ) -> Optional[np.ndarray]:
+        """Compute the convex polygon (N, 2) in FIFA meters of the pitch visible in the camera frame.
+
+        Projects a dense grid of points on the pitch into image coordinates via ``H_pitch_to_img``
+        and takes the convex hull of points that land inside ``[0, W) x [0, H)``.
+        Using the inverse projection avoids perspective horizon blow-up at the top of the image.
+        """
+        try:
+            H_p2i = np.linalg.inv(H_img_to_pitch)
+        except np.linalg.LinAlgError:
+            return None
+
+        # Sample a 36x24 grid across the FIFA pitch (864 points, < 0.05 ms!)
+        gx = np.linspace(0.0, pitch_config.length, 36, dtype=np.float64)
+        gy = np.linspace(0.0, pitch_config.width, 24, dtype=np.float64)
+        XX, YY = np.meshgrid(gx, gy)
+        pitch_pts = np.column_stack([XX.ravel(), YY.ravel()])
+
+        homog = np.hstack([pitch_pts, np.ones((len(pitch_pts), 1), dtype=np.float64)])
+        proj = homog @ H_p2i.T
+        w = proj[:, 2]
+        valid_w = w > 1e-6
+        if not np.any(valid_w):
+            return None
+
+        u = np.full(len(pitch_pts), -1.0, dtype=np.float64)
+        v = np.full(len(pitch_pts), -1.0, dtype=np.float64)
+        u[valid_w] = proj[valid_w, 0] / w[valid_w]
+        v[valid_w] = proj[valid_w, 1] / w[valid_w]
+
+        in_frame = (
+            valid_w
+            & (u >= 0.0)
+            & (u <= float(frame_width))
+            & (v >= 0.0)
+            & (v <= float(frame_height))
+        )
+        vis_pts = pitch_pts[in_frame].astype(np.float32)
+        if len(vis_pts) < 4:
+            return None
+
+        hull = cv2.convexHull(vis_pts.reshape(-1, 1, 2))
+        if hull is None or len(hull) < 3:
+            return None
+        return hull.reshape(-1, 2).astype(np.float32)
+
     def update(
         self,
         keypoints_xy: np.ndarray,

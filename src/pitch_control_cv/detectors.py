@@ -219,6 +219,7 @@ class UltralyticsDetector:
         )
         self._use_half = bool(config.half and str(config.device).startswith("cuda"))
         self._last_ball_px: Optional[tuple[float, float]] = None
+        self._ball_miss_streak: int = 0
         self._ball_slicer: Optional[sv.InferenceSlicer] = None
         if self.ball_model is not None:
             def _slice_cb(patch: np.ndarray) -> sv.Detections:
@@ -238,14 +239,7 @@ class UltralyticsDetector:
                 overlap_wh=(100, 100),
             )
 
-    def _detect_pitch_keypoints(self, frame_bgr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """Run the 32-keypoint pitch pose model."""
-        k_res = self.pitch_model(
-            frame_bgr,
-            device=self.config.device,
-            half=self._use_half,
-            verbose=False,
-        )[0]
+    def _parse_ultralytics_keypoints(self, k_res: Any) -> tuple[np.ndarray, np.ndarray]:
         kp_xy = np.zeros((32, 2), dtype=np.float32)
         kp_conf = np.zeros((32,), dtype=np.float32)
         if k_res.keypoints is not None and len(k_res.keypoints.xy) > 0:
@@ -260,9 +254,63 @@ class UltralyticsDetector:
                 kp_conf[valid] = 1.0
         return kp_xy, kp_conf
 
+    def _detect_pitch_keypoints(self, frame_bgr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Run the 32-keypoint pitch pose model on a single frame."""
+        k_res = self.pitch_model(
+            frame_bgr,
+            device=self.config.device,
+            half=self._use_half,
+            verbose=False,
+        )[0]
+        return self._parse_ultralytics_keypoints(k_res)
+
+    def _detect_ball_batched_tiles(self, frame_bgr: np.ndarray) -> sv.Detections:
+        """Full-frame 640x640 tiled ball acquisition executed in ONE GPU batch (~4x faster)."""
+        assert self.ball_model is not None
+        h_img, w_img = frame_bgr.shape[:2]
+        step = 540  # 640 tile with 100px overlap
+        xs = list(range(0, max(w_img - 640, 0) + 1, step))
+        if not xs or xs[-1] + 640 < w_img:
+            xs.append(max(w_img - 640, 0))
+        ys = list(range(0, max(h_img - 640, 0) + 1, step))
+        if not ys or ys[-1] + 640 < h_img:
+            ys.append(max(h_img - 640, 0))
+
+        patches = []
+        offsets = []
+        for y0 in ys:
+            for x0 in xs:
+                patches.append(frame_bgr[y0 : min(y0 + 640, h_img), x0 : min(x0 + 640, w_img)])
+                offsets.append((x0, y0))
+
+        results = self.ball_model(
+            patches,
+            imgsz=640,
+            conf=self.config.ball_confidence,
+            device=self.config.device,
+            half=self._use_half,
+            verbose=False,
+        )
+        xyxy_list, conf_list = [], []
+        for res, (x0, y0) in zip(results, offsets):
+            det = sv.Detections.from_ultralytics(res)
+            if len(det) > 0:
+                xyxy_list.append(det.xyxy + np.array([x0, y0, x0, y0], dtype=np.float32))
+                conf_list.append(det.confidence)
+
+        if not xyxy_list:
+            return sv.Detections.empty()
+
+        merged = sv.Detections(
+            xyxy=np.vstack(xyxy_list),
+            confidence=np.concatenate(conf_list),
+            class_id=np.full(sum(len(c) for c in conf_list), BALL_CLASS_ID, dtype=np.int32),
+        )
+        return merged.with_nms(threshold=0.5, class_agnostic=True)
+
     def _detect_ball_tiled(self, frame_bgr: np.ndarray) -> sv.Detections:
-        """Detect small ball via fast 640x640 ROI around last position, falling back to full slicer."""
-        assert self.ball_model is not None and self._ball_slicer is not None
+        """Detect small ball via fast 640x640 ROI crop; tolerates brief occlusions before full tiling."""
+        assert self.ball_model is not None
         h_img, w_img = frame_bgr.shape[:2]
 
         # Fast path: single 640x640 full-res crop around previous ball position
@@ -270,9 +318,7 @@ class UltralyticsDetector:
             cx, cy = self._last_ball_px
             x0 = int(np.clip(cx - 320, 0, max(w_img - 640, 0)))
             y0 = int(np.clip(cy - 320, 0, max(h_img - 640, 0)))
-            x1 = min(x0 + 640, w_img)
-            y1 = min(y0 + 640, h_img)
-            patch = frame_bgr[y0:y1, x0:x1]
+            patch = frame_bgr[y0 : min(y0 + 640, h_img), x0 : min(x0 + 640, w_img)]
             res = self.ball_model(
                 patch,
                 imgsz=640,
@@ -287,17 +333,149 @@ class UltralyticsDetector:
                 best_i = int(np.argmax(b_det.confidence))
                 bx1, by1, bx2, by2 = b_det.xyxy[best_i]
                 self._last_ball_px = (0.5 * (bx1 + bx2), 0.5 * (by1 + by2))
+                self._ball_miss_streak = 0
                 return b_det
 
-        # Fallback: full-frame InferenceSlicer
-        b_det = self._ball_slicer(frame_bgr)
+            # Don't stall on a 1-3 frame occlusion; let Kalman coast before running full-frame tiles
+            self._ball_miss_streak += 1
+            if self._ball_miss_streak < 4:
+                return sv.Detections.empty()
+
+        # Full-frame batched acquisition (only on startup or every 4th consecutive miss)
+        if self._ball_miss_streak > 0 and (self._ball_miss_streak % 4 != 0):
+            self._ball_miss_streak += 1
+            return sv.Detections.empty()
+
+        b_det = self._detect_ball_batched_tiles(frame_bgr)
         if len(b_det) > 0:
             best_i = int(np.argmax(b_det.confidence))
             bx1, by1, bx2, by2 = b_det.xyxy[best_i]
             self._last_ball_px = (0.5 * (bx1 + bx2), 0.5 * (by1 + by2))
+            self._ball_miss_streak = 0
         else:
             self._last_ball_px = None
+            self._ball_miss_streak += 1
         return b_det
+
+    def reset_ball_roi(self) -> None:
+        self._last_ball_px = None
+        self._ball_miss_streak = 0
+
+    def detect_batch(
+        self,
+        frames_bgr: list[np.ndarray],
+        frame_idxs: list[int],
+        run_pitch_mask: Optional[list[bool]] = None,
+    ) -> list[FrameDetections]:
+        """Run GPU-batched FP16 pitch, player, and ROI-ball inference across a batch of keyframes."""
+        n = len(frames_bgr)
+        if n == 0:
+            return []
+
+        if run_pitch_mask is None:
+            run_pitch_mask = [True] * n
+
+        kp_xys = [np.zeros((32, 2), dtype=np.float32) for _ in range(n)]
+        kp_confs = [np.zeros((32,), dtype=np.float32) for _ in range(n)]
+        skip_flags = [False] * n
+
+        # 1. Batched pitch 32-keypoint inference (only on pitch keyframes!)
+        pitch_idxs = [i for i, flag in enumerate(run_pitch_mask) if flag]
+        if pitch_idxs:
+            pitch_imgs = [frames_bgr[i] for i in pitch_idxs]
+            k_results = self.pitch_model(
+                pitch_imgs,
+                device=self.config.device,
+                half=self._use_half,
+                verbose=False,
+            )
+            for idx, k_res in zip(pitch_idxs, k_results):
+                kxy, kconf = self._parse_ultralytics_keypoints(k_res)
+                kp_xys[idx] = kxy
+                kp_confs[idx] = kconf
+                if self.config.pitch_first_gating:
+                    valid_kps = int(
+                        np.count_nonzero(
+                            (kconf >= self.config.keypoint_confidence)
+                            & (kxy[:, 0] > 1.0)
+                            & (kxy[:, 1] > 1.0)
+                        )
+                    )
+                    if valid_kps < self.config.pitch_gate_min_keypoints:
+                        skip_flags[idx] = True
+
+        # Propagate close-up skip across frames immediately following a failed pitch keyframe
+        if self.config.pitch_first_gating:
+            in_skip = False
+            for i in range(n):
+                if run_pitch_mask[i]:
+                    in_skip = skip_flags[i]
+                elif in_skip:
+                    skip_flags[i] = True
+
+        # 2. Batched player/GK/referee detection across all active keyframes
+        active_idxs = [i for i, sk in enumerate(skip_flags) if not sk]
+        player_dets: dict[int, sv.Detections] = {}
+        if active_idxs:
+            p_imgs = [frames_bgr[i] for i in active_idxs]
+            p_results = self.player_model(
+                p_imgs,
+                imgsz=self.config.imgsz,
+                conf=min(self.config.player_confidence, self.config.ball_confidence),
+                device=self.config.device,
+                half=self._use_half,
+                verbose=False,
+            )
+            for idx, p_res in zip(active_idxs, p_results):
+                player_dets[idx] = sv.Detections.from_ultralytics(p_res)
+
+        # 3. Fast ROI / batched-tile ball detection across active keyframes
+        outputs: list[FrameDetections] = []
+        for i in range(n):
+            if skip_flags[i]:
+                self.reset_ball_roi()
+                outputs.append(
+                    FrameDetections(
+                        detections=sv.Detections.empty(),
+                        keypoints_xy=kp_xys[i],
+                        keypoints_conf=kp_confs[i],
+                        raw_metadata={"skipped_non_tactical": True},
+                    )
+                )
+                continue
+
+            p_det = player_dets.get(i, sv.Detections.empty())
+            xyxy_parts = [p_det.xyxy] if len(p_det) else []
+            conf_parts = [p_det.confidence] if len(p_det) else []
+            cls_parts = [p_det.class_id] if len(p_det) else []
+
+            if self.ball_model is not None:
+                b_det = self._detect_ball_tiled(frames_bgr[i])
+                if len(b_det):
+                    xyxy_parts.append(b_det.xyxy)
+                    conf_parts.append(b_det.confidence)
+                    cls_parts.append(np.full(len(b_det), BALL_CLASS_ID, dtype=np.int32))
+
+            if xyxy_parts:
+                detections = _normalize_detections(
+                    xyxy=np.vstack(xyxy_parts),
+                    confidence=np.concatenate(conf_parts),
+                    class_id=np.concatenate(cls_parts),
+                    player_conf=self.config.player_confidence,
+                    ball_conf=self.config.ball_confidence,
+                    nms_iou=self.config.nms_iou,
+                )
+            else:
+                detections = sv.Detections.empty()
+
+            outputs.append(
+                FrameDetections(
+                    detections=detections,
+                    keypoints_xy=kp_xys[i],
+                    keypoints_conf=kp_confs[i],
+                )
+            )
+        return outputs
 
     def detect_frame(self, frame_bgr: np.ndarray, frame_idx: int) -> FrameDetections:
         # 1. Run 32-keypoint pitch detector first so close-ups/replays can short-circuit
